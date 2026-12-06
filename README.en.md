@@ -1,0 +1,225 @@
+# dsh-aura
+
+English | [中文](README.md)
+
+**Driverless ambient peripheral lighting sync for [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) (`dsh`)** — plus a standalone, zero-framework Raw HID lighting core (`dsh-aura/core`).
+
+[![License: MIT](https://img.shields.io/badge/License-MIT-0969da.svg)](./LICENSE)
+[![CI](https://github.com/Cenfugh/dsh-aura/actions/workflows/ci.yml/badge.svg)](https://github.com/Cenfugh/dsh-aura/actions/workflows/ci.yml)
+
+![dsh-aura preview](./docs/preview.svg)
+
+---
+
+## Highlights
+
+- **Zero Vendor Bloatware**: Talks directly to your keyboard's custom Raw HID collection (`0xFF60:0x61`) in RAM — no MelGeek Hive, Razer Synapse, or OpenRGB background daemon required, and **zero onboard flash wear**.
+- **Dual-Channel Adaptive Transport (`node-hid` + Browser `WebHID`)**:
+  - **Local Desktop / Web / CLI**: Driven in the background by `node-hid` (works even when the browser tab is closed or minimized).
+  - **Remote SSH Linux Host + Local Browser**: When `dsh --profile web` runs on a remote Linux box over SSH port forwarding (`http://127.0.0.1:<port>`), the Host streams small semantic state transitions and your **local browser drives the keyboard plugged into your desk via WebHID** (powered by an unthrottled Web Worker timer).
+- **Clean Onboard Hand-off**: Fades the light to black, keeps the HID handle warm for a short window (`idleHoldMs`, 3 s default) so an immediate follow-up turn crossfades instead of re-acquiring, then releases (`0x85: 0x00`) and restores your keyboard's native onboard lighting profile.
+- **Extensible Hardware Core (`dsh-aura/core`)**:
+  - A device-agnostic **2 × 3 lighting matrix** — `colorMode` (`single` / `state`) × `motion` (`steady` / `breath` / `flow`). The same semantic program renders onto a 201-LED matrix lightbox, a line strip, or a 1-LED global VIA board.
+  - Built-in driver for **MelGeek MADE90**: the 2.4GHz receiver (`0x3854:0x0303`) is hardware-verified, including independent **201-LED top ambient lightbox** control without disturbing per-key backlights. USB-wired MADE90 is matched generically and remains best-effort. A generic **QMK / VIA** RGB Matrix driver covers other boards at the protocol level (not hardware-verified).
+  - New devices only declare `color` / `motions` / `flowStyles` / zones, lamp geometry, and presentation defaults; no state machine.
+
+---
+
+## Compatibility
+
+| Component | Supported / verified |
+| :--- | :--- |
+| DSH | `>=0.2.2-rc.5 <0.3.0`; tested with `0.2.2-rc.5` |
+| Node (DSH host) | `>=24.9.0` (DSH's own requirement) |
+| Node (`dsh-aura/core` only) | `>=20.10.0` |
+| OS | macOS: MADE90 2.4GHz tested. Linux: needs `hidraw` + udev. Windows: node-hid or WebHID; HID access is exclusive. |
+| Browser WebHID | Chromium-based Chrome / Edge / Opera. Firefox and Safari do not expose WebHID. |
+| Hardware | MADE90 2.4GHz: verified. MADE90 wired: best-effort. QMK/VIA generic: protocol-level, not hardware-verified. |
+
+`dsh-aura` is pre-1.0: configuration and the `dsh-aura/core` API may change between minor releases. Pin a version if you embed the core.
+
+---
+
+## State-to-Aura Mapping
+
+The semantic layer is device-independent. A base tone says what is happening; a one-shot flash says what just happened; an ending farewells the batch and releases the keyboard.
+
+| Priority | Base tone | Trigger | Typical presentation |
+| :---: | :--- | :--- | :--- |
+| **P0** | **Amber** | Any session waiting for approval / an answer | Amber base; double amber flash on arrival |
+| **P1** | **Purple** | Subagents or `workflow` running | Purple base; fixed-count comet drift in `flow` |
+| **P2** | **Cyan** | Shell / file / web tool executing | Cyan base; slow sweep in `flow` |
+| **P3** | **Blue** | Model / session running | DeepSeek blue; slow wave in `flow` |
+
+| Event | Presentation |
+| :--- | :--- |
+| Session completes | Green single flash; green inward ending if it was the last work |
+| Approval / question arrives | Amber double flash (luminance gaps in `single` mode) |
+| Error | Red single flash (double luminance gap in `single` mode); cancels an ending |
+| All work ends | Green ending → off; or amber slow ending if a confirmation is still pending |
+
+> When only a confirmation is pending and no other work is running, the light plays one amber slow ending and releases; it does not stay on as a persistent reminder.
+
+Two presentation axes:
+
+- `colorMode: single | state` — one colour for every state (alerts use luminance), or per-state semantic colours (alerts use colour).
+- `motion: steady | breath | flow` — steady (with optional state blink), breathing, or spatial lightbar flow. `flow` needs a multi-LED line/area device.
+
+Transitions are time-based and frame-rate independent: a base change crossfades over 520 ms while the outgoing tone keeps animating, work starting from idle rises from black, a cold takeover soft-starts from 45% instead of dipping, and every release dims the last frame to black in three steps. A steady-mode crossfade temporarily runs at the animation frame rate and drops back to the 5 FPS idle cadence when it finishes.
+
+The Settings page exposes colour mode, motion, single colour, brightness, animation FPS and four global rhythm scales. Per-state colour/rhythm editing is planned for a later release; device profiles carry the defaults.
+
+---
+
+## Installation
+
+> **Requirements**: DSH `>=0.2.2-rc.5 <0.3.0`. DSH itself requires Node `>=24.9.0`; this package's own `engines.node` floor is `>=20.10.0` (the first Node release with JSON import attributes), so the standalone `dsh-aura/core` export can also be embedded in Node 20.10+ projects.
+
+> **npm status**: `dsh-aura` is not published on npm yet. Install from a local checkout for now.
+
+```bash
+git clone https://github.com/Cenfugh/dsh-aura.git
+
+# Then install the checkout:
+dsh plugin --profile web add /absolute/path/to/dsh-aura
+
+# DSH Desktop uses the "desktop" profile:
+dsh plugin --profile desktop add /absolute/path/to/dsh-aura
+```
+
+> **`node-hid` prebuilds**: During installation, DSH Plugin Manager may ask you to approve `node-hid`'s install check (`pkg-prebuilds-verify`). It verifies the bundled N-API prebuilt binary without a local C++ compiler. If you skip it, the Host `node-hid` channel is unavailable, but browser WebHID still works.
+
+### Upgrading from 0.1.x
+
+- `idleBehavior` is removed. Existing `dim` values are ignored and deleted from the saved config; idle always releases the keyboard back to onboard lighting.
+- Driver `capabilities.perLed` is replaced by `color` / `layout` / `motions` / `flowStyles`.
+- The old `ShaderMixer` / `sampleShaderRgb` / `renderShaderFrame` / `samplePreviewStrip` exports are gone. Use the lighting program APIs (`createProgram`, `renderProgram`, `programFromSnapshot`, `resolvePresentation`, …) from `dsh-aura/core`.
+
+Open **Settings → Ambient aura** (`设置 → 氛围外设`) to inspect connection status, pair a WebHID keyboard on remote SSH hosts, choose colour mode / motion, adjust brightness and rhythm, or preview effects. You can also ask the agent directly via the `aura_control` tool.
+
+---
+
+## Remote SSH + WebUI Setup
+
+When running DSH on a remote Linux machine while your keyboard is plugged into your local Windows/macOS laptop:
+
+1. Forward the DSH Web port over SSH so the browser runs in a **Secure Context** (`127.0.0.1` / `localhost`):
+   ```bash
+   ssh -L 12933:127.0.0.1:12933 user@your-linux-server
+   ```
+2. Open the printed `http://127.0.0.1:12933/?token=<launch-token>` URL in Chrome or Edge on your local machine.
+3. Go to **Settings → Ambient aura** and click **Pair via Browser WebHID** once. Future visits reconnect automatically via `navigator.hid.getDevices()`.
+
+---
+
+## Linux `udev` Permissions (for Local Linux Host / Browser)
+
+On Linux, grant unprivileged user access to your keyboard's `hidraw` node (`/etc/udev/rules.d/70-dsh-aura.rules`):
+
+```udev
+# MelGeek keyboards & 2.4GHz receivers
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="3854", MODE="0660", TAG+="uaccess"
+
+# Other QMK/VIA boards: replace 1234 with the vendor id reported by `lsusb`
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="1234", MODE="0660", TAG+="uaccess"
+```
+
+Reload rules with:
+
+```bash
+sudo udevadm control --reload-rules && sudo udevadm trigger
+```
+
+`TAG+="uaccess"` relies on a local logind seat. On a headless or SSH-only host, use a group instead (for example `GROUP="plugdev"` and add your user to `plugdev`).
+
+Building `node-hid` from source, when no prebuilt binary matches your platform, needs libudev headers: `libudev-dev` on Debian/Ubuntu, `systemd-devel` on Fedora, `libudev-devel` on openSUSE.
+
+---
+
+## Standalone SDK Usage (`dsh-aura/core`)
+
+`dsh-aura/core` has zero DSH, Node, or DOM dependencies and can be embedded into any JavaScript/TypeScript project:
+
+```js
+import { AuraController, createProgram, createDefaultDriverRegistry } from 'dsh-aura/core'
+import { discoverNodeHidPorts } from 'dsh-aura/host'
+
+const controller = new AuraController({
+  registry: createDefaultDriverRegistry(),
+  discoverPorts: discoverNodeHidPorts,
+})
+
+await controller.configure({
+  enabled: true,
+  zones: ['ambient'],
+  colorMode: 'state',   // or 'single'
+  motion: 'flow',       // or 'steady' / 'breath'
+  brightness: 80,
+})
+
+const program = createProgram(Date.now())
+program.base = 'blue'
+program.working = true
+controller.setProgram(program)
+```
+
+---
+
+## Troubleshooting
+
+- **`exclusive access` / `device already open` on macOS or Windows**: the keyboard is asleep, another lighting app (MelGeek Hive, OpenRGB, etc.) still owns the Raw HID collection, or a stale handle survived sleep/wake. The plugin hands the keyboard back before closing on a failed takeover or write, and releases a stale sink when the same device re-enumerates with a new HID path. Wake the keyboard with a key press, close other lighting apps, then click **Rescan**. On Windows, unplug/replug the keyboard or receiver if the handle is still held.
+- **Linux: device is detected but cannot be opened**: check the udev rule above and confirm your user can read the `hidraw` node (`ls -l /dev/hidraw*`). Log out and back in after changing group membership.
+- **No effect while the keyboard is asleep**: raw HID writes cannot reliably wake a sleeping keyboard. Wake it first, then preview or rescan.
+- **`node-hid` unavailable**: the plugin keeps running and falls back to browser WebHID; the settings panel shows which channel is active.
+- **Browser WebHID unsupported**: Firefox and Safari do not implement WebHID. Use Chrome/Edge, or use the local Host `node-hid` channel.
+
+## Testing & Simulation
+
+From cheapest to most physical:
+
+| Command | Needs hardware | Covers |
+| :--- | :---: | :--- |
+| `npm test` | no | 28 deterministic suites: CRC / 0x0F / VIA codecs, driver lifecycles over a mock HID port, the 2×3 lighting matrix, director event ledger, controller release/rescan, plugin route/tool wiring |
+| `npm run simulate` | no | Interactive preview console: pick a lamp type and edit colour mode / motion / brightness / rhythm live, with every frame rendered by the real `renderProgram()`; plus a full `AuraController` + driver replay over an in-memory Raw HID port |
+| `npm run doctor` | yes | Enumerate matching Raw HID interfaces |
+| `npm run smoke` | yes | Live 5-stage ambient-light sequence and clean hand-off |
+
+`npm run simulate` writes a self-contained console to `.simulation/report.html`. It no longer splits the preview by physical keyboard. A single **预览对象** selector is ordered simple → complex: **单色灯珠 (monochrome LED)**, **RGB 灯珠 (single RGB LED)**, **灯条 (strip)**, then **QMK / VIA** (generic single-point RGB), then specific supported models such as **MelGeek MADE90** (201-lamp / 3-row ambient layout). Then edit the settings deck directly: colour mode (`state` / `single`), motion (`steady` / `breath` / `flow`), brightness, single colour, strip length (24 / 60 / 120 / 201), and the four rhythm scales. Switching a setting re-renders the current scene immediately with the browser build of the same `renderProgram()`; unsupported combinations fall back automatically (`flow → breath` on point LEDs, `state → single` on monochrome).
+
+Scenarios are now device-agnostic: full lifecycle, real `LightingDirector` truth, the four base states, five alert/ending envelopes, and six preview programs. The same run still replays the real controller and drivers against a mock HID transport, asserting the `0x85` takeover, zone mask, 12-chunk partial render (`startId 97`), forced full-frame fallback, VIA custom-set packets, clean `0x85:0x00` release, and port close.
+
+```bash
+npm run simulate                                  # HTML + JSON + terminal summary
+npm run simulate:check                            # exit non-zero on invariant failure (CI)
+npm run simulate -- --list                        # list scenarios / variant ids
+npm run simulate -- --scenario lifecycle,alerts   # render a subset
+npm run simulate -- --ansi                        # ANSI lifecycle strips for all three lamp types
+```
+
+The generated `.simulation/` directory is gitignored; open `report.html` directly in a browser.
+
+CI runs `npm test` on Linux, macOS and Windows (Node 24.9+) and fails when the committed `client.js` differs from `npm run build`.
+
+Every preview surface — the Settings lightbar, the simulator canvas and the `--ansi` terminal strips — sRGB-encodes the linear LED bytes before painting them, because screens are gamma-encoded while keyboard drivers take linear PWM levels. Without it, dim states look far darker on screen than on the hardware; with it, what you see is what the LEDs do.
+
+## Contributing New Keyboards
+
+See [CONTRIBUTING.md](./CONTRIBUTING.md) for the general workflow and [docs/CONTRIBUTING-DEVICES.md](./docs/CONTRIBUTING-DEVICES.md) for adding hardware support. Adding another MelGeek model takes a sanitized JSON profile plus one line in the driver registry; adding a new vendor protocol takes a single pure-`Uint8Array` file.
+
+```bash
+npm run doctor   # Enumerate matching HID interfaces
+npm run smoke    # Run a live 5-stage lighting smoke test and release cleanly
+npm test         # Run offline protocol, lighting-matrix, director and controller unit tests
+```
+
+## Security
+
+Report vulnerabilities privately through GitHub Security Advisories; see [SECURITY.md](./SECURITY.md).
+
+## Changelog
+
+See [CHANGELOG.md](./CHANGELOG.md).
+
+## License
+
+[MIT](./LICENSE)

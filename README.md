@@ -1,144 +1,144 @@
 # dsh-aura
 
-English | [中文](README.zh.md)
+[English](README.en.md) | 中文
 
-**Driverless ambient peripheral lighting sync for [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) (`dsh`)** — plus a standalone, zero-framework Raw HID lighting core (`dsh-aura/core`).
+**为 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness)（`dsh`）提供免驱的外设氛围灯同步** —— 同时提供独立、零框架的 Raw HID 灯效核心（`dsh-aura/core`）。
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-0969da.svg)](./LICENSE)
 [![CI](https://github.com/Cenfugh/dsh-aura/actions/workflows/ci.yml/badge.svg)](https://github.com/Cenfugh/dsh-aura/actions/workflows/ci.yml)
 
-![dsh-aura preview](./docs/preview.svg)
+![dsh-aura 预览](./docs/preview.svg)
 
 ---
 
-## Highlights
+## 亮点
 
-- **Zero Vendor Bloatware**: Talks directly to your keyboard's custom Raw HID collection (`0xFF60:0x61`) in RAM — no MelGeek Hive, Razer Synapse, or OpenRGB background daemon required, and **zero onboard flash wear**.
-- **Dual-Channel Adaptive Transport (`node-hid` + Browser `WebHID`)**:
-  - **Local Desktop / Web / CLI**: Driven in the background by `node-hid` (works even when the browser tab is closed or minimized).
-  - **Remote SSH Linux Host + Local Browser**: When `dsh --profile web` runs on a remote Linux box over SSH port forwarding (`http://127.0.0.1:<port>`), the Host streams small semantic state transitions and your **local browser drives the keyboard plugged into your desk via WebHID** (powered by an unthrottled Web Worker timer).
-- **Clean Onboard Hand-off**: Fades the light to black, keeps the HID handle warm for a short window (`idleHoldMs`, 3 s default) so an immediate follow-up turn crossfades instead of re-acquiring, then releases (`0x85: 0x00`) and restores your keyboard's native onboard lighting profile.
-- **Extensible Hardware Core (`dsh-aura/core`)**:
-  - A device-agnostic **2 × 3 lighting matrix** — `colorMode` (`single` / `state`) × `motion` (`steady` / `breath` / `flow`). The same semantic program renders onto a 201-LED matrix lightbox, a line strip, or a 1-LED global VIA board.
-  - Built-in driver for **MelGeek MADE90**: the 2.4GHz receiver (`0x3854:0x0303`) is hardware-verified, including independent **201-LED top ambient lightbox** control without disturbing per-key backlights. USB-wired MADE90 is matched generically and remains best-effort. A generic **QMK / VIA** RGB Matrix driver covers other boards at the protocol level (not hardware-verified).
-  - New devices only declare `color` / `motions` / `flowStyles` / zones, lamp geometry, and presentation defaults; no state machine.
+- **零厂商后台依赖**：直接通过键盘的 Raw HID 集合（`0xFF60:0x61`）在内存中驱动灯效，无需 MelGeek Hive、Razer Synapse 或 OpenRGB 常驻后台，也**不会擦写键盘板载 Flash**。
+- **双通道自适应传输（`node-hid` + 浏览器 `WebHID`）**：
+  - **本机 Desktop / Web / CLI**：由 `node-hid` 在后台驱动（关闭或最小化浏览器标签页仍然生效）。
+  - **远程 SSH Linux Host + 本地浏览器**：当 `dsh --profile web` 运行在远端 Linux 主机并通过 SSH 端口转发访问（`http://127.0.0.1:<port>`）时，Host 只发送语义状态，本地浏览器通过 **WebHID** 直接驱动你桌面上的键盘（使用不受限的 Web Worker 定时器）。
+- **干净的板载灯效交还**：空闲时先把灯效淡出到黑色，并保持 HID 句柄一小段时间（`idleHoldMs`，默认 3 秒），以便下一轮对话从淡出状态平滑交叉淡入；随后发送 `0x85: 0x00` 释放硬件，恢复键盘原生板载灯效。
+- **可扩展硬件核心（`dsh-aura/core`）**：
+  - 设备无关的 **2 × 3 灯效矩阵** —— `colorMode`（`single` / `state`）× `motion`（`steady` / `breath` / `flow`）。同一套语义程序可以渲染到 201 颗灯的矩阵灯箱、灯条或单灯 VIA 键盘。
+  - 内置 **MelGeek MADE90** 驱动：2.4GHz 接收器（`0x3854:0x0303`）已通过硬件实测，可独立控制 **201 颗顶部氛围灯**，不影响按键背光。MADE90 有线模式走通用匹配，属于 best-effort。通用 **QMK / VIA** RGB Matrix 驱动覆盖其他键盘，但只做到协议层支持，未做硬件实测。
+  - 新设备只需声明 `color` / `motions` / `flowStyles` / 灯区、灯珠几何和呈现默认值，不需要写状态机。
 
 ---
 
-## Compatibility
+## 兼容性
 
-| Component | Supported / verified |
+| 组件 | 支持 / 验证状态 |
 | :--- | :--- |
-| DSH | `>=0.2.2-rc.5 <0.3.0`; tested with `0.2.2-rc.5` |
-| Node (DSH host) | `>=24.9.0` (DSH's own requirement) |
-| Node (`dsh-aura/core` only) | `>=20.10.0` |
-| OS | macOS: MADE90 2.4GHz tested. Linux: needs `hidraw` + udev. Windows: node-hid or WebHID; HID access is exclusive. |
-| Browser WebHID | Chromium-based Chrome / Edge / Opera. Firefox and Safari do not expose WebHID. |
-| Hardware | MADE90 2.4GHz: verified. MADE90 wired: best-effort. QMK/VIA generic: protocol-level, not hardware-verified. |
+| DSH | `>=0.2.2-rc.5 <0.3.0`；实测 `0.2.2-rc.5` |
+| Node（DSH Host） | `>=24.9.0`（DSH 自身要求） |
+| Node（仅 `dsh-aura/core`） | `>=20.10.0` |
+| 操作系统 | macOS：MADE90 2.4GHz 已实测。Linux：需要 `hidraw` + udev。Windows：node-hid 或 WebHID；HID 访问是独占的。 |
+| 浏览器 WebHID | 基于 Chromium 的 Chrome / Edge / Opera。Firefox 和 Safari 不提供 WebHID。 |
+| 硬件 | MADE90 2.4GHz：已验证。MADE90 有线：best-effort。QMK/VIA 通用驱动：协议层支持，未做硬件实测。 |
 
-`dsh-aura` is pre-1.0: configuration and the `dsh-aura/core` API may change between minor releases. Pin a version if you embed the core.
+`dsh-aura` 仍处于 1.0 之前：配置和 `dsh-aura/core` API 可能在小版本之间变化。如果你把 core 嵌入自己的项目，建议锁定版本。
 
 ---
 
-## State-to-Aura Mapping
+## 状态到灯效的映射
 
-The semantic layer is device-independent. A base tone says what is happening; a one-shot flash says what just happened; an ending farewells the batch and releases the keyboard.
+语义层与设备无关。基础色调表示当前正在发生什么；一次性闪烁表示刚刚发生了什么；结束效果负责收尾并释放键盘。
 
-| Priority | Base tone | Trigger | Typical presentation |
+| 优先级 | 基础色调 | 触发条件 | 典型呈现 |
 | :---: | :--- | :--- | :--- |
-| **P0** | **Amber** | Any session waiting for approval / an answer | Amber base; double amber flash on arrival |
-| **P1** | **Purple** | Subagents or `workflow` running | Purple base; fixed-count comet drift in `flow` |
-| **P2** | **Cyan** | Shell / file / web tool executing | Cyan base; slow sweep in `flow` |
-| **P3** | **Blue** | Model / session running | DeepSeek blue; slow wave in `flow` |
+| **P0** | **琥珀色** | 任意会话在等待审批 / 回答 | 琥珀色底；到达时双闪 |
+| **P1** | **紫色** | 子代理或 `workflow` 正在运行 | 紫色底；`flow` 模式下固定数量的彗星漂移 |
+| **P2** | **青色** | Shell / 文件 / 网页工具正在执行 | 青色底；`flow` 模式下慢速扫光 |
+| **P3** | **蓝色** | 模型 / 会话正在运行 | DeepSeek 蓝；`flow` 模式下慢速波浪 |
 
-| Event | Presentation |
+| 事件 | 呈现 |
 | :--- | :--- |
-| Session completes | Green single flash; green inward ending if it was the last work |
-| Approval / question arrives | Amber double flash (luminance gaps in `single` mode) |
-| Error | Red single flash (double luminance gap in `single` mode); cancels an ending |
-| All work ends | Green ending → off; or amber slow ending if a confirmation is still pending |
+| 会话完成 | 绿色单次闪烁；如果这是最后一项工作，则播放绿色向内收束的结束效果 |
+| 审批 / 提问到达 | 琥珀色双闪（`single` 模式下用亮度间隔区分） |
+| 错误 | 红色单次闪烁（`single` 模式下两次亮度间隔）；会取消正在播放的结束效果 |
+| 所有工作结束 | 绿色结束效果 → 熄灭；如果仍有确认待处理，则播放琥珀色慢速结束效果 |
 
-> When only a confirmation is pending and no other work is running, the light plays one amber slow ending and releases; it does not stay on as a persistent reminder.
+> 只有确认待处理、没有其他工作运行时，灯效会播放一次琥珀色慢速结束效果然后释放；不会一直亮着作为提醒。
 
-Two presentation axes:
+两条呈现轴：
 
-- `colorMode: single | state` — one colour for every state (alerts use luminance), or per-state semantic colours (alerts use colour).
-- `motion: steady | breath | flow` — steady (with optional state blink), breathing, or spatial lightbar flow. `flow` needs a multi-LED line/area device.
+- `colorMode: single | state` —— 所有状态使用同一种颜色（告警用亮度区分），或每个状态使用各自的语义颜色（告警用颜色区分）。
+- `motion: steady | breath | flow` —— 常亮（可叠加状态闪烁）、呼吸，或空间灯条流动。`flow` 需要多灯珠的线形 / 面形设备。
 
-Transitions are time-based and frame-rate independent: a base change crossfades over 520 ms while the outgoing tone keeps animating, work starting from idle rises from black, a cold takeover soft-starts from 45% instead of dipping, and every release dims the last frame to black in three steps. A steady-mode crossfade temporarily runs at the animation frame rate and drops back to the 5 FPS idle cadence when it finishes.
+过渡基于时间，与帧率无关：基础色调切换会在 520 ms 内交叉淡化，旧色调继续动画；从空闲开始工作时从黑色升起；冷启动接管会从 45% 软启动而不是先变暗；每次释放都会用三步把最后一帧淡出到黑色。`steady` 模式下的交叉淡化会临时使用动画帧率，结束后回到 5 FPS 的空闲节奏。
 
-The Settings page exposes colour mode, motion, single colour, brightness, animation FPS and four global rhythm scales. Per-state colour/rhythm editing is planned for a later release; device profiles carry the defaults.
+设置页提供颜色模式、动态、单色颜色、亮度、动画帧率和四个全局节奏缩放。逐状态的颜色 / 节奏编辑计划在后续版本提供；设备档案会携带默认值。
 
 ---
 
-## Installation
+## 安装
 
-> **Requirements**: DSH `>=0.2.2-rc.5 <0.3.0`. DSH itself requires Node `>=24.9.0`; this package's own `engines.node` floor is `>=20.10.0` (the first Node release with JSON import attributes), so the standalone `dsh-aura/core` export can also be embedded in Node 20.10+ projects.
+> **要求**：DSH `>=0.2.2-rc.5 <0.3.0`。DSH 自身要求 Node `>=24.9.0`；本包的 `engines.node` 下界是 `>=20.10.0`（第一个支持 JSON import attributes 的 Node 版本），因此独立的 `dsh-aura/core` 也可以嵌入 Node 20.10+ 项目。
 
-> **npm status**: `dsh-aura` is not published on npm yet. Install from a local checkout for now.
+> **npm 状态**：`dsh-aura` 尚未发布到 npm。目前请从本地 checkout 安装。
 
 ```bash
 git clone https://github.com/Cenfugh/dsh-aura.git
 
-# Then install the checkout:
+# 然后把插件管理器指向这个 checkout：
 dsh plugin --profile web add /absolute/path/to/dsh-aura
 
-# DSH Desktop uses the "desktop" profile:
+# DSH Desktop 使用 "desktop" profile：
 dsh plugin --profile desktop add /absolute/path/to/dsh-aura
 ```
 
-> **`node-hid` prebuilds**: During installation, DSH Plugin Manager may ask you to approve `node-hid`'s install check (`pkg-prebuilds-verify`). It verifies the bundled N-API prebuilt binary without a local C++ compiler. If you skip it, the Host `node-hid` channel is unavailable, but browser WebHID still works.
+> **`node-hid` 预编译包**：安装时 DSH Plugin Manager 可能会要求你批准 `node-hid` 的安装检查（`pkg-prebuilds-verify`）。它会验证随包提供的 N-API 预编译二进制，不需要本地 C++ 编译器。即使跳过，Host 的 `node-hid` 通道不可用，浏览器 WebHID 仍然可以工作。
 
-### Upgrading from 0.1.x
+### 从 0.1.x 升级
 
-- `idleBehavior` is removed. Existing `dim` values are ignored and deleted from the saved config; idle always releases the keyboard back to onboard lighting.
-- Driver `capabilities.perLed` is replaced by `color` / `layout` / `motions` / `flowStyles`.
-- The old `ShaderMixer` / `sampleShaderRgb` / `renderShaderFrame` / `samplePreviewStrip` exports are gone. Use the lighting program APIs (`createProgram`, `renderProgram`, `programFromSnapshot`, `resolvePresentation`, …) from `dsh-aura/core`.
+- `idleBehavior` 已移除。旧的 `dim` 值会被忽略并从保存的配置中删除；空闲时始终把键盘归还给板载灯效。
+- 驱动的 `capabilities.perLed` 被 `color` / `layout` / `motions` / `flowStyles` 取代。
+- 旧的 `ShaderMixer` / `sampleShaderRgb` / `renderShaderFrame` / `samplePreviewStrip` 导出已移除。请使用 `dsh-aura/core` 的灯效程序 API（`createProgram`、`renderProgram`、`programFromSnapshot`、`resolvePresentation` 等）。
 
-Open **Settings → Ambient aura** (`设置 → 氛围外设`) to inspect connection status, pair a WebHID keyboard on remote SSH hosts, choose colour mode / motion, adjust brightness and rhythm, or preview effects. You can also ask the agent directly via the `aura_control` tool.
+打开 **设置 → 氛围外设** 可以查看连接状态、在远程 SSH 主机上配对 WebHID 键盘、选择颜色模式 / 动态、调整亮度和节奏，或预览灯效。也可以直接让 agent 通过 `aura_control` 工具操作。
 
 ---
 
-## Remote SSH + WebUI Setup
+## 远程 SSH + WebUI 配置
 
-When running DSH on a remote Linux machine while your keyboard is plugged into your local Windows/macOS laptop:
+当 DSH 运行在远端 Linux 机器，而键盘插在本地 Windows / macOS 笔记本上时：
 
-1. Forward the DSH Web port over SSH so the browser runs in a **Secure Context** (`127.0.0.1` / `localhost`):
+1. 通过 SSH 转发 DSH Web 端口，让浏览器处于**安全上下文**（`127.0.0.1` / `localhost`）：
    ```bash
    ssh -L 12933:127.0.0.1:12933 user@your-linux-server
    ```
-2. Open the printed `http://127.0.0.1:12933/?token=<launch-token>` URL in Chrome or Edge on your local machine.
-3. Go to **Settings → Ambient aura** and click **Pair via Browser WebHID** once. Future visits reconnect automatically via `navigator.hid.getDevices()`.
+2. 在本地 Chrome 或 Edge 打开终端打印的 `http://127.0.0.1:12933/?token=<launch-token>` URL。
+3. 打开 **设置 → 氛围外设**，点击一次 **授权浏览器 WebHID 键盘**。之后通过 `navigator.hid.getDevices()` 自动重连。
 
 ---
 
-## Linux `udev` Permissions (for Local Linux Host / Browser)
+## Linux `udev` 权限（本机 Linux Host / 浏览器）
 
-On Linux, grant unprivileged user access to your keyboard's `hidraw` node (`/etc/udev/rules.d/70-dsh-aura.rules`):
+在 Linux 上，给当前用户授予键盘 `hidraw` 节点的访问权限（`/etc/udev/rules.d/70-dsh-aura.rules`）：
 
 ```udev
-# MelGeek keyboards & 2.4GHz receivers
+# MelGeek 键盘和 2.4GHz 接收器
 SUBSYSTEM=="hidraw", ATTRS{idVendor}=="3854", MODE="0660", TAG+="uaccess"
 
-# Other QMK/VIA boards: replace 1234 with the vendor id reported by `lsusb`
+# 其他 QMK/VIA 键盘：把 1234 换成 `lsusb` 看到的 vendor id
 SUBSYSTEM=="hidraw", ATTRS{idVendor}=="1234", MODE="0660", TAG+="uaccess"
 ```
 
-Reload rules with:
+重新加载规则：
 
 ```bash
 sudo udevadm control --reload-rules && sudo udevadm trigger
 ```
 
-`TAG+="uaccess"` relies on a local logind seat. On a headless or SSH-only host, use a group instead (for example `GROUP="plugdev"` and add your user to `plugdev`).
+`TAG+="uaccess"` 依赖本地 logind seat。对于无头或纯 SSH 主机，可以改用用户组（例如 `GROUP="plugdev"` 并把用户加入 `plugdev`）。
 
-Building `node-hid` from source, when no prebuilt binary matches your platform, needs libudev headers: `libudev-dev` on Debian/Ubuntu, `systemd-devel` on Fedora, `libudev-devel` on openSUSE.
+当没有匹配平台的预编译二进制、需要从源码构建 `node-hid` 时，需要 libudev 头文件：Debian/Ubuntu 上是 `libudev-dev`，Fedora 上是 `systemd-devel`，openSUSE 上是 `libudev-devel`。
 
 ---
 
-## Standalone SDK Usage (`dsh-aura/core`)
+## 独立 SDK 用法（`dsh-aura/core`）
 
-`dsh-aura/core` has zero DSH, Node, or DOM dependencies and can be embedded into any JavaScript/TypeScript project:
+`dsh-aura/core` **不依赖 DSH、Node 或 DOM**，可以嵌入任意 JavaScript/TypeScript 项目：
 
 ```js
 import { AuraController, createProgram, createDefaultDriverRegistry } from 'dsh-aura/core'
@@ -152,8 +152,8 @@ const controller = new AuraController({
 await controller.configure({
   enabled: true,
   zones: ['ambient'],
-  colorMode: 'state',   // or 'single'
-  motion: 'flow',       // or 'steady' / 'breath'
+  colorMode: 'state',   // 或 'single'
+  motion: 'flow',       // 或 'steady' / 'breath'
   brightness: 80,
 })
 
@@ -165,61 +165,61 @@ controller.setProgram(program)
 
 ---
 
-## Troubleshooting
+## 排障
 
-- **`exclusive access` / `device already open` on macOS or Windows**: the keyboard is asleep, another lighting app (MelGeek Hive, OpenRGB, etc.) still owns the Raw HID collection, or a stale handle survived sleep/wake. The plugin hands the keyboard back before closing on a failed takeover or write, and releases a stale sink when the same device re-enumerates with a new HID path. Wake the keyboard with a key press, close other lighting apps, then click **Rescan**. On Windows, unplug/replug the keyboard or receiver if the handle is still held.
-- **Linux: device is detected but cannot be opened**: check the udev rule above and confirm your user can read the `hidraw` node (`ls -l /dev/hidraw*`). Log out and back in after changing group membership.
-- **No effect while the keyboard is asleep**: raw HID writes cannot reliably wake a sleeping keyboard. Wake it first, then preview or rescan.
-- **`node-hid` unavailable**: the plugin keeps running and falls back to browser WebHID; the settings panel shows which channel is active.
-- **Browser WebHID unsupported**: Firefox and Safari do not implement WebHID. Use Chrome/Edge, or use the local Host `node-hid` channel.
+- **macOS 或 Windows 上出现 `exclusive access` / `device already open`**：键盘可能处于休眠状态，另一个灯效软件（MelGeek Hive、OpenRGB 等）仍占用 Raw HID 集合，或休眠 / 唤醒后残留了旧句柄。插件在接管或写入失败时会先把键盘归还再关闭；当同一设备以新的 HID 路径重新枚举时，也会释放旧 sink。按一下键盘唤醒，关闭其他灯效软件，然后点击 **重新扫描**。Windows 上如果句柄仍被占用，重新插拔键盘或接收器。
+- **Linux：能检测到设备但无法打开**：检查上面的 udev 规则，并确认当前用户可以读取 `hidraw` 节点（`ls -l /dev/hidraw*`）。修改用户组后需要重新登录。
+- **键盘休眠时没有效果**：Raw HID 写入无法可靠唤醒休眠中的键盘。先按键唤醒，再预览或重新扫描。
+- **`node-hid` 不可用**：插件仍会继续运行并回退到浏览器 WebHID；设置面板会显示当前使用的通道。
+- **浏览器不支持 WebHID**：Firefox 和 Safari 没有实现 WebHID。请使用 Chrome / Edge，或使用本机 Host 的 `node-hid` 通道。
 
-## Testing & Simulation
+## 测试与模拟
 
-From cheapest to most physical:
+从成本最低到最接近真机：
 
-| Command | Needs hardware | Covers |
+| 命令 | 需要硬件 | 覆盖内容 |
 | :--- | :---: | :--- |
-| `npm test` | no | 28 deterministic suites: CRC / 0x0F / VIA codecs, driver lifecycles over a mock HID port, the 2×3 lighting matrix, director event ledger, controller release/rescan, plugin route/tool wiring |
-| `npm run simulate` | no | Interactive preview console: pick a lamp type and edit colour mode / motion / brightness / rhythm live, with every frame rendered by the real `renderProgram()`; plus a full `AuraController` + driver replay over an in-memory Raw HID port |
-| `npm run doctor` | yes | Enumerate matching Raw HID interfaces |
-| `npm run smoke` | yes | Live 5-stage ambient-light sequence and clean hand-off |
+| `npm test` | 否 | 28 个确定性测试套件：CRC / 0x0F / VIA 编解码、Mock HID 端口上的驱动生命周期、2×3 灯效矩阵、director 事件账本、controller 释放 / 重扫、插件路由 / 工具接线 |
+| `npm run simulate` | 否 | 交互式预览控制台：选择灯珠类型并实时编辑颜色模式 / 动态 / 亮度 / 节奏，每一帧都由真实的 `renderProgram()` 渲染；另外还有完整的 `AuraController` + 驱动回放，运行在内存 Raw HID 端口上 |
+| `npm run doctor` | 是 | 枚举匹配的 Raw HID 接口 |
+| `npm run smoke` | 是 | 真机五阶段氛围灯序列和干净交还 |
 
-`npm run simulate` writes a self-contained console to `.simulation/report.html`. It no longer splits the preview by physical keyboard. A single **预览对象** selector is ordered simple → complex: **单色灯珠 (monochrome LED)**, **RGB 灯珠 (single RGB LED)**, **灯条 (strip)**, then **QMK / VIA** (generic single-point RGB), then specific supported models such as **MelGeek MADE90** (201-lamp / 3-row ambient layout). Then edit the settings deck directly: colour mode (`state` / `single`), motion (`steady` / `breath` / `flow`), brightness, single colour, strip length (24 / 60 / 120 / 201), and the four rhythm scales. Switching a setting re-renders the current scene immediately with the browser build of the same `renderProgram()`; unsupported combinations fall back automatically (`flow → breath` on point LEDs, `state → single` on monochrome).
+`npm run simulate` 会写一个自包含的控制台到 `.simulation/report.html`。它不再按物理键盘拆分预览。单个 **预览对象** 选择器按从简单到复杂排列：**单色灯珠**、**RGB 灯珠**、**灯条**，然后是 **QMK / VIA**（通用单点 RGB），最后是 **MelGeek MADE90**（201 灯 / 3 行氛围灯布局）等具体型号。然后直接编辑设置：颜色模式（`state` / `single`）、动态（`steady` / `breath` / `flow`）、亮度、单色颜色、灯条长度（24 / 60 / 120 / 201）以及四个节奏缩放。切换设置会立即用浏览器端的同一套 `renderProgram()` 重新渲染当前场景；不支持的组合会自动回退（点状灯珠上 `flow → breath`，单色灯珠上 `state → single`）。
 
-Scenarios are now device-agnostic: full lifecycle, real `LightingDirector` truth, the four base states, five alert/ending envelopes, and six preview programs. The same run still replays the real controller and drivers against a mock HID transport, asserting the `0x85` takeover, zone mask, 12-chunk partial render (`startId 97`), forced full-frame fallback, VIA custom-set packets, clean `0x85:0x00` release, and port close.
-
-```bash
-npm run simulate                                  # HTML + JSON + terminal summary
-npm run simulate:check                            # exit non-zero on invariant failure (CI)
-npm run simulate -- --list                        # list scenarios / variant ids
-npm run simulate -- --scenario lifecycle,alerts   # render a subset
-npm run simulate -- --ansi                        # ANSI lifecycle strips for all three lamp types
-```
-
-The generated `.simulation/` directory is gitignored; open `report.html` directly in a browser.
-
-CI runs `npm test` on Linux, macOS and Windows (Node 24.9+) and fails when the committed `client.js` differs from `npm run build`.
-
-Every preview surface — the Settings lightbar, the simulator canvas and the `--ansi` terminal strips — sRGB-encodes the linear LED bytes before painting them, because screens are gamma-encoded while keyboard drivers take linear PWM levels. Without it, dim states look far darker on screen than on the hardware; with it, what you see is what the LEDs do.
-
-## Contributing New Keyboards
-
-See [CONTRIBUTING.md](./CONTRIBUTING.md) for the general workflow and [docs/CONTRIBUTING-DEVICES.md](./docs/CONTRIBUTING-DEVICES.md) for adding hardware support. Adding another MelGeek model takes a sanitized JSON profile plus one line in the driver registry; adding a new vendor protocol takes a single pure-`Uint8Array` file.
+场景现在与设备无关：完整生命周期、真实的 `LightingDirector` 状态、四种基础状态、五种告警 / 结束包络，以及六个预览程序。同一次运行仍会在 Mock HID 传输上回放真实的 controller 和驱动，断言 `0x85` 接管、灯区掩码、12 包分块渲染（`startId 97`）、强制全帧回退、VIA custom-set 包、干净的 `0x85:0x00` 释放和端口关闭。
 
 ```bash
-npm run doctor   # Enumerate matching HID interfaces
-npm run smoke    # Run a live 5-stage lighting smoke test and release cleanly
-npm test         # Run offline protocol, lighting-matrix, director and controller unit tests
+npm run simulate                                  # HTML + JSON + 终端摘要
+npm run simulate:check                            # 不变量失败时返回非零（CI）
+npm run simulate -- --list                        # 列出场景 / 变体 id
+npm run simulate -- --scenario lifecycle,alerts   # 只渲染子集
+npm run simulate -- --ansi                        # 为三种灯珠类型输出 ANSI 生命周期条
 ```
 
-## Security
+生成的 `.simulation/` 目录已在 `.gitignore` 中；直接用浏览器打开 `report.html` 即可。
 
-Report vulnerabilities privately through GitHub Security Advisories; see [SECURITY.md](./SECURITY.md).
+CI 会在 Linux、macOS 和 Windows（Node 24.9+）上运行 `npm test`，并在提交的 `client.js` 与 `npm run build` 结果不一致时失败。
 
-## Changelog
+所有预览界面 —— 设置页灯条、模拟器画布和 `--ansi` 终端条 —— 都会在绘制前对线性 LED 字节做 sRGB 编码，因为屏幕是 gamma 编码的，而键盘驱动接收的是线性 PWM 亮度。不做编码时，暗色状态在屏幕上会比真机暗得多；做了之后，所见即 LED 所得。
 
-See [CHANGELOG.md](./CHANGELOG.md).
+## 贡献新键盘
 
-## License
+通用流程见 [CONTRIBUTING.md](CONTRIBUTING.md)，硬件支持见 [docs/CONTRIBUTING-DEVICES.md](docs/CONTRIBUTING-DEVICES.md)。新增一个 MelGeek 型号只需要一个脱敏的 JSON 档案和驱动注册表中的一行；新增一个厂商协议只需要一个纯 `Uint8Array` 文件。
+
+```bash
+npm run doctor   # 枚举匹配的 HID 接口
+npm run smoke    # 运行真机五阶段灯效测试并干净释放
+npm test         # 运行离线协议、灯效矩阵、director 和 controller 单元测试
+```
+
+## 安全
+
+请通过 GitHub Security Advisories 私下报告漏洞；详见 [SECURITY.md](SECURITY.md)。
+
+## 更新日志
+
+见 [CHANGELOG.md](CHANGELOG.md)。
+
+## 许可证
 
 [MIT](./LICENSE)
