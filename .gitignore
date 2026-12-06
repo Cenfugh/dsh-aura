@@ -1,0 +1,17 @@
+node_modules/
+*.tgz
+.simulation/
+.DS_Store
+Thumbs.db
+
+# Local secrets and credentials
+.env
+.env.*
+*.pem
+*.key
+*.p12
+.npmrc
+
+# Logs and coverage
+*.log
+coverage/

@@ -1,0 +1,60 @@
+/**
+ * Public entry for `dsh-aura/core`: zero-DSH, zero-DOM, zero-Node-API core SDK.
+ */
+export { crc16CcittFalse } from './crc16.js'
+export {
+  COLOR_MODES,
+  MOTIONS,
+  BASE_STATES,
+  PROGRAM_VERSION,
+  LIGHTING_REVISION,
+  BASE_CROSSFADE_MS,
+  SRGB_GAMMA,
+  srgbByte,
+  TONES,
+  BASE_TO_KIND,
+  TONE_TO_STATE,
+  PRESENTATION_DEFAULTS,
+  mergePresentation,
+  parseHexColor,
+  resolvePresentation,
+  createProgram,
+  advanceFlowClock,
+  previewProgram,
+  programFromSnapshot,
+  flashDurationMs,
+  endingDurationMs,
+  renderProgram,
+  sampleStrip,
+  programIsLive,
+  programIsSettling,
+  baseTransitionActive,
+  programNeedsAnimation,
+  snapshotFromProgram,
+  semanticKindFromProgram,
+  steadyFps,
+} from './lighting.js'
+export { AuraController } from './controller.js'
+export {
+  DriverRegistry,
+  createDefaultDriverRegistry,
+} from './drivers/registry.js'
+export {
+  MELGEEK_RAW_USAGE_PAGE,
+  MELGEEK_RAW_USAGE,
+  MELGEEK_REPORT_BYTES,
+  MELGEEK_MAX_PAYLOAD,
+  MELGEEK_LAMPS_PER_PACKET,
+  encodeMelgeekPacket,
+  parseMelgeekWirelessAck,
+  encodeMelgeekColorChunks,
+  createMelgeekHiveDriver,
+} from './drivers/melgeek-hive.js'
+export {
+  VIA_RAW_USAGE_PAGE,
+  VIA_RAW_USAGE,
+  VIA_REPORT_BYTES,
+  rgbToViaHsv,
+  encodeViaRgbSet,
+  createQmkViaDriver,
+} from './drivers/qmk-via.js'

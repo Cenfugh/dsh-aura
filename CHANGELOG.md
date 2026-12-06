@@ -1,0 +1,55 @@
+# Changelog
+
+All notable changes to this project are documented in this file. The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project follows [Semantic Versioning](https://semver.org/). While pre-1.0, minor versions may include breaking changes.
+
+## [0.2.4] - 2026-12-06
+
+### Added
+
+- CI workflow: Linux/macOS/Windows test matrix, browser bundle sync check, and lighting invariant replay.
+- Pull request template and `.gitattributes` LF normalization.
+
+### Fixed
+
+- Align `engines.node` with the JSON import attribute floor (`>=20.10.0`) and narrow `engines.dsh` to the tested `>=0.2.2-rc.5 <0.3.0` range.
+- Hand the keyboard back through `driver.release()` before closing when a write fails, and guarantee the port is closed even when the release throws.
+- Wait for an in-flight HID write before releasing or fading, serialize concurrent releases, and make `scanNow()` wait for an in-flight release.
+- Close the HID handle when a takeover handshake fails, so sleep/wake retries can re-acquire the device.
+- Widen the idle-release test window to avoid CI flakiness.
+
+## [0.2.3] - 2026-12-05
+
+### Fixed
+
+- Breath rendering and preview output now match the real hardware.
+
+## [0.2.1] - 2026-12-05
+
+### Added
+
+- Fade into and out of idle with a warm hand-off instead of a hard cut.
+- Interactive lighting simulator (`npm run simulate`).
+
+## [0.2.0] - 2026-12-05
+
+### Added
+
+- Event-driven lighting language: base tone, one-shot flash, and batch ending.
+- Device-independent 2 x 3 presentation matrix: `colorMode` (`single` / `state`) and `motion` (`steady` / `breath` / `flow`).
+- Settings page for colour mode, motion, single colour, brightness, animation FPS, and rhythm scales.
+- Browser WebHID passthrough for remote SSH hosts.
+
+### Changed
+
+- Driver capabilities now declare `color` / `layout` / `motions` / `flowStyles`.
+
+### Removed
+
+- Legacy shader exports (`ShaderMixer`, `sampleShaderRgb`, `renderShaderFrame`, `samplePreviewStrip`).
+- The `idleBehavior` config value; idle always releases the keyboard.
+
+## [0.1.0] - 2026-12-04
+
+### Added
+
+- Initial release with MelGeek MADE90 (2.4GHz and wired) and generic QMK/VIA Raw HID support.

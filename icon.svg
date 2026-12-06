@@ -1,0 +1,23 @@
+<svg width="36" height="36" viewBox="0 0 36 36" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <linearGradient id="dshAuraBar" x1="7" y1="11.5" x2="29" y2="11.5" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#51CFDB" />
+      <stop offset="0.52" stop-color="#5B8DEF" />
+      <stop offset="1" stop-color="#8A72F6" />
+    </linearGradient>
+    <linearGradient id="dshAuraBody" x1="6" y1="15" x2="30" y2="27" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#7EA7EE" />
+      <stop offset="1" stop-color="#5269E1" />
+    </linearGradient>
+  </defs>
+  <path d="M11 7.2C13.2 5.9 15.5 5.3 18 5.3C20.5 5.3 22.8 5.9 25 7.2" stroke="#51CFDB" stroke-width="1.6" stroke-linecap="round" />
+  <rect x="6" y="9.5" width="24" height="4" rx="2" fill="url(#dshAuraBar)" />
+  <rect x="6" y="15.5" width="24" height="12.5" rx="3" stroke="url(#dshAuraBody)" stroke-width="2" />
+  <rect x="9.5" y="18.5" width="3" height="2.4" rx="0.8" fill="#6B8CE8" />
+  <rect x="14.2" y="18.5" width="3" height="2.4" rx="0.8" fill="#6B8CE8" />
+  <rect x="18.8" y="18.5" width="3" height="2.4" rx="0.8" fill="#6B8CE8" />
+  <rect x="23.5" y="18.5" width="3" height="2.4" rx="0.8" fill="#6B8CE8" />
+  <rect x="9.5" y="22.6" width="3" height="2.4" rx="0.8" fill="#5874DF" />
+  <rect x="14" y="22.6" width="8" height="2.4" rx="0.8" fill="#5874DF" />
+  <rect x="23.5" y="22.6" width="3" height="2.4" rx="0.8" fill="#5874DF" />
+</svg>

@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Aura 外设氛围灯同步",
+    "description": "将 DeepSeek Harness 实时状态（思考、工具执行、多代理编排、待确认、完成与报错）免厂商驱动同步至物理键盘光幕；支持单色/按状态 × 常亮/呼吸/灯条 的 2×3 灯效矩阵（内置已实测的 MelGeek MADE90 2.4G、best-effort 有线支持及通用 QMK/VIA 驱动）。支持本机 node-hid 后台常驻与远程 SSH 浏览器 WebHID 自动选路；全程 RAM 实时渲染不写板载 Flash，空闲或关闭插件时自动归还键盘原生灯效。可在「设置 → 氛围外设」或通过 aura_control 工具配置。",
+    "detail": "docs/DETAIL.zh.md"
+  }
+}

@@ -1,0 +1,539 @@
+/**
+ * dsh-aura Host plugin entry.
+ * Aggregates DSH session/agent states into a LightingDirector program, drives local
+ * Raw HID peripherals via `node-hid` when available, exposes an owner-authenticated
+ * `/api/dsh-aura` sync endpoint for Settings UI and remote SSH WebHID passthrough,
+ * and registers the `aura_control` tool.
+ */
+import Schema from '@deepseek-ai/schemastery'
+import {
+  AuraController,
+  COLOR_MODES,
+  LIGHTING_REVISION,
+  MOTIONS,
+  createDefaultDriverRegistry,
+  parseHexColor,
+} from './src/core/index.js'
+import { discoverNodeHidPorts, isNodeHidAvailable } from './src/host/node-hid-port.js'
+import { LightingDirector } from './src/host/state-aggregator.js'
+
+export const name = 'dsh-aura'
+
+/**
+ * All user-facing tuning fields are declared `.volatile()` so edits persisted
+ * to `cordis.patch.yml` (and Chokidar's 2-second write-stability reconciliation)
+ * commit in place via `loader/volatile-update` without remounting the plugin or
+ * dropping active HID handles.
+ */
+export const Config = Schema.object({
+  enabled: Schema.boolean().default(true).volatile(),
+  transportMode: Schema.union(['auto', 'host', 'webhid']).default('auto').volatile(),
+  driverId: Schema.string().default('auto').volatile(),
+  zones: Schema.array(
+    Schema.union(['ambient', 'key']),
+  ).default(['ambient']).volatile(),
+  brightness: Schema.number().min(0).max(100).default(75).volatile(),
+  fps: Schema.number().min(15).max(60).default(45).volatile(),
+  idleHoldMs: Schema.number().min(0).max(15000).default(3000).volatile(),
+  colorMode: Schema.union(['auto', 'single', 'state']).default('auto').volatile(),
+  motion: Schema.union(['auto', 'steady', 'breath', 'flow']).default('auto').volatile(),
+  singleColor: Schema.string().default('').volatile(),
+  blinkScale: Schema.number().min(0.5).max(2).default(1).volatile(),
+  breathScale: Schema.number().min(0.5).max(2).default(1).volatile(),
+  flowScale: Schema.number().min(0.5).max(2).default(1).volatile(),
+  flashScale: Schema.number().min(0.5).max(2).default(1).volatile(),
+})
+
+const API_ROUTE_PATH = '/api/dsh-aura'
+const LONG_POLL_HEARTBEAT_MS = 22000
+const TOOL_BOUNDARY_SETTLE_MS = 1200
+const PERSIST_DEBOUNCE_MS = 1500
+const PERSIST_MAX_DEFER_MS = 15000
+
+const VALID_TRANSPORTS = new Set(['auto', 'host', 'webhid'])
+const VALID_COLOR_MODES = new Set(COLOR_MODES)
+const VALID_MOTIONS = new Set(MOTIONS)
+const VALID_ZONES = new Set(['ambient', 'key'])
+const VALID_PREVIEW_KINDS = new Set([
+  'streaming',
+  'executing_tool',
+  'orchestrating',
+  'awaiting_human',
+  'completed',
+  'error',
+])
+
+function unwrapVolatile(val) {
+  return val && typeof val === 'object' && typeof val.get === 'function' ? val.get() : val
+}
+
+function clampScale(value) {
+  const n = typeof value === 'number' && Number.isFinite(value) ? value : 1
+  return Math.max(0.5, Math.min(2, Math.round(n * 100) / 100))
+}
+
+export function normalizeAuraConfig(raw = {}) {
+  const input = raw && typeof raw === 'object' ? raw : {}
+  const enabledVal = unwrapVolatile(input.enabled)
+  const transportVal = unwrapVolatile(input.transportMode)
+  const driverVal = unwrapVolatile(input.driverId)
+  const zonesVal = unwrapVolatile(input.zones)
+  const brightnessVal = unwrapVolatile(input.brightness)
+  const fpsVal = unwrapVolatile(input.fps)
+  const idleHoldVal = unwrapVolatile(input.idleHoldMs)
+  const colorModeVal = unwrapVolatile(input.colorMode)
+  const motionVal = unwrapVolatile(input.motion)
+  const singleColorVal = unwrapVolatile(input.singleColor)
+  const blinkScaleVal = unwrapVolatile(input.blinkScale)
+  const breathScaleVal = unwrapVolatile(input.breathScale)
+  const flowScaleVal = unwrapVolatile(input.flowScale)
+  const flashScaleVal = unwrapVolatile(input.flashScale)
+
+  const enabled = typeof enabledVal === 'boolean' ? enabledVal : true
+  const transportMode = VALID_TRANSPORTS.has(transportVal) ? transportVal : 'auto'
+  const driverId = typeof driverVal === 'string' && driverVal.trim() ? driverVal.trim() : 'auto'
+  const rawZones = Array.isArray(zonesVal) ? zonesVal.filter(z => VALID_ZONES.has(z)) : []
+  const zones = rawZones.length > 0 ? Array.from(new Set(rawZones)) : ['ambient']
+  const rawBrightness = typeof brightnessVal === 'number' && Number.isFinite(brightnessVal) ? brightnessVal : 75
+  const brightness = Math.max(0, Math.min(100, Math.round(rawBrightness)))
+  const rawFps = typeof fpsVal === 'number' && Number.isFinite(fpsVal) ? fpsVal : 45
+  const fps = Math.max(15, Math.min(60, Math.round(rawFps)))
+  const rawIdleHold = typeof idleHoldVal === 'number' && Number.isFinite(idleHoldVal) ? idleHoldVal : 3000
+  const idleHoldMs = Math.max(0, Math.min(15000, Math.round(rawIdleHold)))
+  const colorMode = VALID_COLOR_MODES.has(colorModeVal) ? colorModeVal : 'auto'
+  const motion = VALID_MOTIONS.has(motionVal) ? motionVal : 'auto'
+  const singleColor = typeof singleColorVal === 'string' && parseHexColor(singleColorVal)
+    ? singleColorVal.trim()
+    : ''
+
+  return {
+    enabled,
+    transportMode,
+    driverId,
+    zones,
+    brightness,
+    fps,
+    idleHoldMs,
+    colorMode,
+    motion,
+    singleColor,
+    blinkScale: clampScale(blinkScaleVal),
+    breathScale: clampScale(breathScaleVal),
+    flowScale: clampScale(flowScaleVal),
+    flashScale: clampScale(flashScaleVal),
+  }
+}
+
+function jsonResponse(body, status = 200) {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: {
+      'content-type': 'application/json; charset=utf-8',
+      'cache-control': 'no-store',
+    },
+  })
+}
+
+export function apply(ctx, rawConfig) {
+  let config = normalizeAuraConfig(rawConfig)
+  const registry = createDefaultDriverRegistry()
+
+  let revision = 1
+  let nodeHidReady = false
+  /** @type {Set<() => void>} */
+  const waiters = new Set()
+
+  const bumpRevision = () => {
+    revision++
+    for (const wake of waiters) wake()
+    waiters.clear()
+  }
+
+  // Keep cyan through a tool burst: 1200ms > 520ms crossfade and typical tool-to-tool gaps.
+  const director = new LightingDirector({ baseHoldMs: TOOL_BOUNDARY_SETTLE_MS })
+  const hostController = new AuraController({
+    registry,
+    discoverPorts: discoverNodeHidPorts,
+    onStatusChange: bumpRevision,
+  })
+
+  const syncControllerConfig = async () => {
+    const allowHost = config.enabled && config.transportMode !== 'webhid'
+    await hostController.configure({
+      enabled: allowHost,
+      driverId: config.driverId,
+      zones: config.zones,
+      brightness: config.brightness,
+      fps: config.fps,
+      idleHoldMs: config.idleHoldMs,
+      colorMode: config.colorMode,
+      motion: config.motion,
+      singleColor: config.singleColor,
+      blinkScale: config.blinkScale,
+      breathScale: config.breathScale,
+      flowScale: config.flowScale,
+      flashScale: config.flashScale,
+    })
+    if (allowHost) {
+      await hostController.scanNow()
+    }
+  }
+
+  const unsubProgram = director.onProgramChange((program) => {
+    hostController.setProgram(program)
+  })
+  hostController.setProgram(director.getProgram())
+
+  void isNodeHidAvailable().then((ok) => {
+    nodeHidReady = ok
+    bumpRevision()
+    return syncControllerConfig()
+  })
+
+  function buildStatusSnapshot() {
+    const hostSnap = hostController.snapshot()
+    let activeTransport = 'idle'
+    if (config.enabled) {
+      if (config.transportMode === 'webhid') {
+        activeTransport = 'webhid'
+      } else if (hostSnap.connected || hostSnap.detected) {
+        activeTransport = 'host'
+      } else if (config.transportMode === 'auto') {
+        activeTransport = 'webhid-standby'
+      }
+    }
+    return {
+      revision,
+      renderer: LIGHTING_REVISION,
+      config,
+      state: hostSnap.activeState,
+      lighting: hostSnap.lighting,
+      activeTransport,
+      nodeHidReady,
+      host: hostSnap,
+      drivers: registry.list().map(d => ({
+        id: d.id,
+        displayName: d.displayName,
+        verified: d.verified,
+        capabilities: {
+          ...d.capabilities,
+          zones: Array.from(d.capabilities.zones || []),
+          motions: Array.from(d.capabilities.motions || []),
+          flowStyles: Array.from(d.capabilities.flowStyles || []),
+        },
+      })),
+    }
+  }
+
+  let dirtyForDisk = false
+  let dirtySinceMs = 0
+  let persistTimer = null
+  let persisting = false
+
+  function clearPersistTimer() {
+    if (persistTimer) {
+      clearTimeout(persistTimer)
+      persistTimer = null
+    }
+  }
+
+  async function flushPersistToDisk() {
+    if (!dirtyForDisk || persisting) return
+    const entry = ctx.fiber?.entry
+    const editor = ctx.get('configEditor')
+    if (!entry || !editor) {
+      dirtyForDisk = false
+      return
+    }
+    const snapshotToWrite = { ...config }
+    dirtyForDisk = false
+    persisting = true
+    try {
+      await editor.edit(entry, current => {
+        const next = { ...current, ...snapshotToWrite }
+        delete next.idleBehavior
+        return next
+      })
+    } catch {
+      // Retain live in-memory config if profile file is temporarily locked or overridden
+    } finally {
+      persisting = false
+      if (dirtyForDisk) {
+        schedulePersist(PERSIST_DEBOUNCE_MS)
+      }
+    }
+  }
+
+  function schedulePersist(delayMs = PERSIST_DEBOUNCE_MS) {
+    clearPersistTimer()
+    if (!dirtyForDisk) return
+    persistTimer = setTimeout(() => {
+      persistTimer = null
+      if (!dirtyForDisk) return
+      const deferrable = hostController.shouldOwnHardware() && (Date.now() - dirtySinceMs < PERSIST_MAX_DEFER_MS)
+      if (deferrable) {
+        schedulePersist(1200)
+        return
+      }
+      void flushPersistToDisk()
+    }, delayMs)
+    if (typeof persistTimer === 'object' && typeof persistTimer.unref === 'function') {
+      persistTimer.unref()
+    }
+  }
+
+  async function saveConfigPatch(patch) {
+    const merged = normalizeAuraConfig({ ...config, ...patch })
+    const canPersist = Boolean(ctx.fiber?.entry && ctx.get('configEditor'))
+    config = merged
+    await syncControllerConfig()
+    bumpRevision()
+    if (canPersist) {
+      if (!dirtyForDisk) dirtySinceMs = Date.now()
+      dirtyForDisk = true
+      schedulePersist(PERSIST_DEBOUNCE_MS)
+    }
+    return { persisted: canPersist, status: buildStatusSnapshot() }
+  }
+
+  async function runControlAction(args) {
+    const action = args.action || 'status'
+    if (action === 'status') {
+      return { ok: true, ...buildStatusSnapshot() }
+    }
+    if (action === 'rescan') {
+      await hostController.scanNow()
+      return { ok: true, ...buildStatusSnapshot() }
+    }
+    if (action === 'preview') {
+      const kind = VALID_PREVIEW_KINDS.has(args.effect) ? args.effect : 'completed'
+      const durationMs = typeof args.durationMs === 'number' ? args.durationMs : 3500
+      hostController.preview(kind, durationMs)
+      if (dirtyForDisk) {
+        schedulePersist(Math.max(PERSIST_DEBOUNCE_MS, durationMs + 700))
+      }
+      if (config.enabled && config.transportMode !== 'webhid') {
+        await hostController.scanNow()
+      }
+      bumpRevision()
+      return { ok: true, ...buildStatusSnapshot() }
+    }
+    if (action === 'clear_preview') {
+      hostController.clearPreview()
+      bumpRevision()
+      return { ok: true, ...buildStatusSnapshot() }
+    }
+    if (action === 'configure') {
+      const patch = {}
+      if (typeof args.enabled === 'boolean') patch.enabled = args.enabled
+      if (typeof args.transportMode === 'string') patch.transportMode = args.transportMode
+      if (typeof args.driverId === 'string') patch.driverId = args.driverId
+      if (Array.isArray(args.zones)) patch.zones = args.zones
+      if (typeof args.brightness === 'number') patch.brightness = args.brightness
+      if (typeof args.fps === 'number') patch.fps = args.fps
+      if (typeof args.idleHoldMs === 'number') patch.idleHoldMs = args.idleHoldMs
+      if (typeof args.colorMode === 'string') patch.colorMode = args.colorMode
+      if (typeof args.motion === 'string') patch.motion = args.motion
+      if (typeof args.singleColor === 'string') patch.singleColor = args.singleColor
+      if (typeof args.blinkScale === 'number') patch.blinkScale = args.blinkScale
+      if (typeof args.breathScale === 'number') patch.breathScale = args.breathScale
+      if (typeof args.flowScale === 'number') patch.flowScale = args.flowScale
+      if (typeof args.flashScale === 'number') patch.flashScale = args.flashScale
+      const res = await saveConfigPatch(patch)
+      return { ok: true, persisted: res.persisted, ...res.status }
+    }
+    throw new Error(`Unsupported aura action: ${String(action)}`)
+  }
+
+  // Lifecycle registrations
+  ctx.effect(() => {
+    const detachAggregator = director.attach(ctx)
+    const offVolatile = ctx.on('loader/volatile-update', () => {
+      if (dirtyForDisk || persisting) return
+      const next = normalizeAuraConfig(rawConfig)
+      if (JSON.stringify(next) !== JSON.stringify(config)) {
+        config = next
+        void syncControllerConfig().then(bumpRevision)
+      }
+    })
+    return async () => {
+      clearPersistTimer()
+      offVolatile()
+      unsubProgram()
+      detachAggregator()
+      for (const wake of waiters) wake()
+      waiters.clear()
+      await hostController.dispose()
+    }
+  }, 'dsh-aura: host runtime')
+
+  // Owner-authenticated Fetch endpoint (works across Web HTTP, SSH port-forwarding, and Desktop IPC)
+  ctx.inject(['connection'], (connCtx) => {
+    connCtx.effect(() => connCtx.connection.fetch.register({
+      path: API_ROUTE_PATH,
+      methods: ['GET', 'POST'],
+      requestBody: 'buffered',
+      async fetch(request) {
+        if (request.method === 'GET') {
+          const url = new URL(request.url)
+          const since = Number(url.searchParams.get('since') || '0')
+          if (since > 0 && since === revision && !request.signal.aborted) {
+            await new Promise((resolve) => {
+              const timer = setTimeout(done, LONG_POLL_HEARTBEAT_MS)
+              function done() {
+                clearTimeout(timer)
+                waiters.delete(done)
+                request.signal.removeEventListener('abort', done)
+                resolve()
+              }
+              waiters.add(done)
+              request.signal.addEventListener('abort', done, { once: true })
+            })
+          }
+          return jsonResponse({ ok: true, ...buildStatusSnapshot() })
+        }
+
+        let body
+        try {
+          body = await request.json()
+        } catch {
+          return jsonResponse({ ok: false, error: 'Invalid JSON request body' }, 400)
+        }
+        try {
+          const result = await runControlAction(body && typeof body === 'object' ? body : {})
+          return jsonResponse(result)
+        } catch (err) {
+          return jsonResponse({
+            ok: false,
+            error: err instanceof Error ? err.message : String(err),
+          }, 400)
+        }
+      },
+    }), 'dsh-aura: connection route')
+  })
+
+  // Shared operation exposed as an Agent Tool (`user-actions.md`: one operation, two callers)
+  ctx.inject(['tools'], (toolCtx) => {
+    toolCtx.effect(() => toolCtx.tools.register({
+      name: 'aura_control',
+      description: 'Inspect or adjust dsh-aura peripheral ambient lighting settings, rescan local HID devices, or trigger a temporary status light preview.',
+      parameters: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          action: {
+            type: 'string',
+            enum: ['status', 'configure', 'preview', 'clear_preview', 'rescan'],
+            description: 'Operation to perform: status reads connected devices and settings; configure updates settings; preview plays an effect temporarily; clear_preview resumes live state; rescan probes local USB/2.4G HID devices.',
+          },
+          enabled: {
+            type: 'boolean',
+            description: 'For configure: enable or pause ambient lighting sync.',
+          },
+          driverId: {
+            type: 'string',
+            description: 'For configure: driver id, or "auto" for the first matching driver.',
+          },
+          transportMode: {
+            type: 'string',
+            enum: ['auto', 'host', 'webhid'],
+            description: 'For configure: auto (Host node-hid first, browser WebHID fallback), host only, or browser webhid only.',
+          },
+          colorMode: {
+            type: 'string',
+            enum: ['auto', 'single', 'state'],
+            description: 'For configure: single = one colour for all states; state = per-state semantic colours; auto = device default.',
+          },
+          motion: {
+            type: 'string',
+            enum: ['auto', 'steady', 'breath', 'flow'],
+            description: 'For configure: steady (optional base blink), breath, flow (spatial lightbar; multi-LED only), or auto.',
+          },
+          singleColor: {
+            type: 'string',
+            description: 'For configure: #RRGGBB colour used by single mode; empty string uses the device default.',
+          },
+          zones: {
+            type: 'array',
+            items: { type: 'string', enum: ['ambient', 'key'] },
+            description: 'For configure: lighting zones to drive, e.g. ["ambient"] for top lightbox only or ["ambient", "key"] for full keyboard.',
+          },
+          brightness: {
+            type: 'number',
+            description: 'For configure: master brightness percentage from 0 to 100.',
+          },
+          fps: {
+            type: 'number',
+            description: 'For configure: breath/flow/event animation frame rate in Hz (15 to 60, default 45).',
+          },
+          idleHoldMs: {
+            type: 'number',
+            description: 'For configure: keep the HID handle warm this many ms after activity ends before handing back to onboard lighting (0 disables, default 3000).',
+          },
+          blinkScale: {
+            type: 'number',
+            description: 'For configure: base blink frequency scale from 0.5 to 2.0.',
+          },
+          breathScale: {
+            type: 'number',
+            description: 'For configure: breathing frequency scale from 0.5 to 2.0.',
+          },
+          flowScale: {
+            type: 'number',
+            description: 'For configure: flow speed scale from 0.5 to 2.0.',
+          },
+          flashScale: {
+            type: 'number',
+            description: 'For configure: event flash duration scale from 0.5 to 2.0.',
+          },
+          effect: {
+            type: 'string',
+            enum: ['streaming', 'executing_tool', 'orchestrating', 'awaiting_human', 'completed', 'error'],
+            description: 'For preview: semantic lighting effect to play under the current colour mode and motion.',
+          },
+          durationMs: {
+            type: 'number',
+            description: 'For preview: preview duration in milliseconds (500 to 15000, default 3500).',
+          },
+        },
+        required: ['action'],
+      },
+      output: {
+        schema: {
+          type: 'object',
+          additionalProperties: true,
+          properties: {
+            ok: { type: 'boolean' },
+            activeTransport: { type: 'string' },
+            persisted: { type: 'boolean' },
+          },
+          required: ['ok', 'activeTransport'],
+        },
+        render(_args, value) {
+          const v = /** @type {any} */ (value)
+          const devices = Array.isArray(v.host?.devices) ? v.host.devices : []
+          const devSummary = devices.length > 0
+            ? devices.map(d => `${d.displayName} (${d.lampCount} LEDs, ${d.colorMode || 'auto'}/${d.motion || 'auto'})`).join(', ')
+            : 'none on host'
+          const flash = v.lighting?.flash?.kind || 'none'
+          const first = devices[0]
+          const diag = first
+            ? ` | dev0 frames=${first.frames ?? 0} range=${first.peakRange ? `[${first.peakRange.join('..')}]/${Math.round((first.peakWindowMs || 0) / 1000)}s` : '?'} breath=${first.breath ? `${first.breath.hz}Hz/${first.breath.amplitude}` : 'n/a'} age=${first.lastWriteAgeMs ?? '?'}ms interval=${v.host?.renderIntervalMs ?? '?'}ms`
+            : ''
+          const errText = v.host?.lastError ? ` | err=${v.host.lastError}` : ''
+          return [{
+            type: 'text',
+            text: `Aura [${v.activeTransport}] renderer=${v.renderer || 'unknown'} base=${v.lighting?.base ?? 'off'} flash=${flash} brightness=${v.config?.brightness ?? 0}% fps=${v.config?.fps ?? 45} mode=${v.config?.colorMode || 'auto'}/${v.config?.motion || 'auto'} zones=${(v.config?.zones || []).join('+')} | host devices: ${devSummary}${diag}${errText}`,
+          }]
+        },
+      },
+      isConcurrencySafe(args) {
+        return args && typeof args === 'object' && /** @type {any} */ (args).action === 'status'
+      },
+      async execute(args) {
+        const input = args && typeof args === 'object' ? /** @type {any} */ (args) : { action: 'status' }
+        return runControlAction(input)
+      },
+    }), 'dsh-aura: aura_control tool')
+  })
+}

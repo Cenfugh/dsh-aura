@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Aura peripheral sync",
+    "description": "Syncs live DeepSeek Harness agent states (streaming, tool execution, multi-agent orchestration, pending confirmation, completion and errors) to keyboard ambient lightbars with a single/state x steady/breath/flow matrix over driverless Raw HID, with a hardware-verified MelGeek MADE90 2.4GHz path, best-effort wired support, and a generic QMK/VIA driver. Automatically pairs local Host node-hid with Browser WebHID passthrough for remote SSH hosts, renders purely in RAM without touching onboard flash, and releases native keyboard lighting when idle or disabled. Configure in Settings -> Ambient aura or with the aura_control tool.",
+    "detail": "docs/DETAIL.md"
+  }
+}

@@ -1,0 +1,1200 @@
+#!/usr/bin/env node
+/**
+ * Deterministic test suite for dsh-aura 0.2.0:
+ * - CRC / MelGeek / VIA codecs and driver lifecycles
+ * - lighting 2x3 matrix (single/state x steady/breath/flow), flash/ending envelopes
+ * - resolvePresentation fallbacks, snapshot adoption
+ * - LightingDirector session ledger, pending-only collapse, error collision
+ * - AuraController program scheduling/release + Host plugin route/tool wiring
+ */
+import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import path from 'node:path'
+
+import {
+  AuraController,
+  DriverRegistry,
+  advanceFlowClock,
+  createDefaultDriverRegistry,
+  createProgram,
+  crc16CcittFalse,
+  encodeMelgeekColorChunks,
+  encodeMelgeekPacket,
+  flashDurationMs,
+  parseMelgeekWirelessAck,
+  previewProgram,
+  programFromSnapshot,
+  programIsLive,
+  programIsSettling,
+  programNeedsAnimation,
+  resolvePresentation,
+  sampleStrip,
+  snapshotFromProgram,
+} from '../src/core/index.js'
+import { buildMelgeekProfileFromHiveCache } from '../scripts/extract-profile.mjs'
+import { LightingDirector } from '../src/host/state-aggregator.js'
+import { Config as HostConfigSchema, apply as applyHostPlugin, normalizeAuraConfig } from '../index.js'
+
+class MockHidPort {
+  constructor(info, { rejectNonZeroStartOnce = false } = {}) {
+    this.info = info
+    this.rejectNonZeroStartOnce = rejectNonZeroStartOnce
+    this.writes = []
+    this.features = []
+    this.inbox = []
+    this.closed = false
+  }
+
+  enqueueAck(command, statusBytes = [0, 0, 0, 0]) {
+    const body = new Uint8Array(statusBytes)
+    const crc = crc16CcittFalse(body)
+    const pkt = new Uint8Array(64)
+    pkt[0] = 0x0f
+    pkt[1] = command & 0x7f
+    pkt[2] = body.length
+    pkt[3] = 0
+    pkt[4] = 1
+    pkt[5] = 0
+    pkt[6] = crc & 0xff
+    pkt[7] = (crc >>> 8) & 0xff
+    pkt.set(body, 8)
+    this.inbox.push(pkt)
+  }
+
+  async writeOutput(reportId, payload) {
+    this.writes.push({ reportId, payload: new Uint8Array(payload) })
+    const cmd = payload[1]
+    const isWireless = payload[4] === 0x01
+    if (!isWireless) return
+    if (cmd === 0x85 || cmd === 0x83) {
+      this.enqueueAck(cmd)
+    } else if (cmd === 0x86) {
+      const isFinal = payload[8] === 1
+      const startId = payload[11] | (payload[12] << 8)
+      if (isFinal) {
+        if (this.rejectNonZeroStartOnce && startId > 0) {
+          this.rejectNonZeroStartOnce = false
+          this.enqueueAck(0x86, [1, 0, 0, 0])
+        } else {
+          this.enqueueAck(0x86, [0, 0, 0, 0])
+        }
+      }
+    }
+  }
+
+  async sendFeature(reportId, payload) {
+    this.features.push({ reportId, payload: new Uint8Array(payload) })
+  }
+
+  async readInput() {
+    return this.inbox.shift() ?? null
+  }
+
+  async close() {
+    this.closed = true
+  }
+}
+
+function makeOptions({ colorMode = 'state', motion = 'steady', brightness = 100, lampCount = 8, singleColor = '' } = {}) {
+  const resolved = resolvePresentation({
+    capabilities: { color: true, layout: 'area', motions: ['steady', 'breath', 'flow'] },
+    presentation: null,
+    config: { colorMode, motion, singleColor, brightness },
+  })
+  return { ...resolved, brightness, lampCount }
+}
+
+function makeProgram(overrides = {}) {
+  const now = overrides.nowMs ?? 0
+  return {
+    ...createProgram(now - 10_000),
+    base: 'blue',
+    working: true,
+    ...overrides,
+  }
+}
+
+const suites = []
+function test(name, fn) {
+  suites.push({ name, fn })
+}
+
+test('CRC-16/CCITT-FALSE matches standard 123456789 check value 0x29B1', () => {
+  const ascii = new TextEncoder().encode('123456789')
+  assert.equal(crc16CcittFalse(ascii), 0x29b1)
+  assert.equal(crc16CcittFalse(new Uint8Array([0x01])), 0xf1d1)
+})
+
+test('MelGeek 0x0F packet framing, chunking (201 lamps -> 12 packets), and wireless ACK parser', () => {
+  const pkt = encodeMelgeekPacket(0x85, new Uint8Array([0x01]), true)
+  assert.equal(pkt.length, 64)
+  assert.equal(pkt[0], 0x0f)
+  assert.equal(pkt[1], 0x85)
+  assert.equal(pkt[2], 1)
+  assert.equal(pkt[4], 1)
+  assert.equal(pkt[8], 1)
+
+  const rgb = new Uint8Array(201 * 3).fill(120)
+  const chunks = encodeMelgeekColorChunks(97, rgb, true)
+  assert.equal(chunks.length, 12)
+  assert.equal(chunks[0][8], 0)
+  assert.equal(chunks[0][9], 17)
+  assert.equal(chunks[0][11] | (chunks[0][12] << 8), 97)
+  const last = chunks[11]
+  assert.equal(last[8], 1)
+  assert.equal(last[9], 14)
+  assert.equal(last[11] | (last[12] << 8), 284)
+
+  const port = new MockHidPort({ vendorId: 0x3854, productId: 0x0303, productName: 'MADE90 24-2.4G', usagePage: 0xff60, usage: 0x61, interfaceNumber: 2 })
+  port.enqueueAck(0x85, [0, 0, 0, 0])
+  assert.equal(parseMelgeekWirelessAck(port.inbox[0], 0x85), 'ok')
+})
+
+test('MADE90 driver lifecycle over MockHidPort (partial range + full-frame fallback + clean release)', async () => {
+  const registry = createDefaultDriverRegistry()
+  const desc = {
+    vendorId: 0x3854,
+    productId: 0x0303,
+    productName: 'MADE90 24-2.4G',
+    usagePage: 0xff60,
+    usage: 0x61,
+    interfaceNumber: 2,
+  }
+  const driver = registry.resolveDriver(desc)
+  assert.ok(driver)
+  assert.equal(driver.id, 'melgeek-made90')
+  assert.equal(driver.capabilities.color, true)
+  assert.equal(driver.capabilities.layout, 'area')
+  assert.deepEqual(driver.capabilities.motions, ['steady', 'breath', 'flow'])
+  assert.ok(driver.capabilities.flowStyles.includes('wave'))
+
+  const port = new MockHidPort(desc, { rejectNonZeroStartOnce: true })
+  const zones = new Set(['ambient'])
+  const session = await driver.acquire(port, zones)
+  assert.equal(session.lamps.length, 201)
+
+  const frame = new Uint8Array(201 * 3).fill(120)
+  await driver.render(session, frame)
+  assert.equal(session.forceFullFrame, true)
+
+  await driver.release(session)
+  assert.equal(port.closed, true)
+  const releasePkt = port.writes.at(-1).payload
+  assert.equal(releasePkt[1], 0x85)
+  assert.equal(releasePkt[8], 0x00)
+})
+
+test('QMK/VIA driver matches non-MelGeek boards, exposes point capabilities, and dedupes HSV frames', async () => {
+  const registry = createDefaultDriverRegistry()
+  const desc = {
+    vendorId: 0x3434,
+    productId: 0x0120,
+    productName: 'Keychron Q1',
+    usagePage: 0xff60,
+    usage: 0x61,
+    interfaceNumber: 1,
+  }
+  const driver = registry.resolveDriver(desc)
+  assert.ok(driver)
+  assert.equal(driver.id, 'qmk-via-generic')
+  assert.equal(driver.capabilities.color, true)
+  assert.equal(driver.capabilities.layout, 'point')
+  assert.deepEqual(driver.capabilities.motions, ['steady', 'breath'])
+  assert.equal(driver.capabilities.motions.includes('flow'), false)
+
+  const port = new MockHidPort(desc)
+  const session = await driver.acquire(port, new Set(['ambient']))
+  const writesAfterAcquire = port.writes.length
+  await driver.render(session, new Uint8Array([30, 140, 255]))
+  const writesAfterFirst = port.writes.length
+  assert.ok(writesAfterFirst > writesAfterAcquire)
+  await driver.render(session, new Uint8Array([30, 140, 255]))
+  assert.equal(port.writes.length, writesAfterFirst)
+  await driver.release(session)
+  assert.equal(port.closed, true)
+})
+
+test('Profile sanitizer strips chipId and infers multi-row v coordinates', () => {
+  const fakeRaw = {
+    chipId: 'SECRET_CHIP_SERIAL_DO_NOT_LEAK', // intentionally fake; asserted to be stripped
+    lamps: [
+      { lamp_id: 0, lamp_purposes: 1, input_Binding: 41, x: 10000, y: 20000 },
+      { lamp_id: 1, lamp_purposes: 1, input_Binding: 42, x: 50000, y: 60000 },
+      { lamp_id: 2, lamp_purposes: 2, input_Binding: 0, x: 10000, y: 4450 },
+      { lamp_id: 3, lamp_purposes: 2, input_Binding: 0, x: 30000, y: 4450 },
+      { lamp_id: 4, lamp_purposes: 2, input_Binding: 0, x: 10000, y: 4450 },
+      { lamp_id: 5, lamp_purposes: 2, input_Binding: 0, x: 30000, y: 4450 },
+    ],
+  }
+  const profile = buildMelgeekProfileFromHiveCache(fakeRaw, {
+    id: 'test-board',
+    displayName: 'Test Board',
+    verified: false,
+    vendorId: 0x3854,
+    wirelessProductIds: [],
+    wiredProductIds: [0x9999],
+    productNameHints: ['TEST'],
+  })
+  assert.equal('chipId' in profile, false)
+  assert.equal(JSON.stringify(profile).includes('SECRET_CHIP'), false)
+  assert.equal(profile.lamps[2].v, 0)
+  assert.equal(profile.lamps[4].v, 1)
+})
+
+test('resolvePresentation resolves auto, mono state, and flow fallbacks', () => {
+  const area = resolvePresentation({
+    capabilities: { color: true, layout: 'area', motions: ['steady', 'breath', 'flow'] },
+    presentation: { defaultColorMode: 'state', defaultMotion: 'flow' },
+    config: { colorMode: 'auto', motion: 'auto' },
+  })
+  assert.equal(area.colorMode, 'state')
+  assert.equal(area.motion, 'flow')
+  assert.equal(area.deviceColor, true)
+
+  const singleLed = resolvePresentation({
+    capabilities: { color: true, layout: 'point', motions: ['steady', 'breath'] },
+    presentation: { defaultColorMode: 'state', defaultMotion: 'flow' },
+    config: { colorMode: 'auto', motion: 'auto' },
+  })
+  assert.equal(singleLed.motion, 'breath')
+  assert.match(singleLed.fallback, /flow/)
+
+  const mono = resolvePresentation({
+    capabilities: { color: false, layout: 'point', motions: ['steady', 'breath'] },
+    presentation: null,
+    config: { colorMode: 'state', motion: 'steady' },
+  })
+  assert.equal(mono.colorMode, 'single')
+  assert.equal(mono.deviceColor, false)
+  assert.match(mono.fallback, /state/)
+})
+
+test('state mode renders semantic colours; single mode renders one colour with luminance alerts', () => {
+  const program = makeProgram({ base: 'blue' })
+  const stateOpts = makeOptions({ colorMode: 'state', motion: 'steady' })
+  const singleOpts = makeOptions({ colorMode: 'single', motion: 'steady', singleColor: '#FF0000' })
+  const stateColors = sampleStrip(program, 3, 1000, stateOpts)
+  const singleColors = sampleStrip(program, 3, 1000, singleOpts)
+  assert.match(stateColors[0], /^rgb\(47, 123, 255\)$/)
+  assert.match(singleColors[0], /^rgb\(255, 0, 0\)$/)
+
+  const flashProgram = {
+    ...makeProgram({ base: 'blue' }),
+    flash: { id: 1, kind: 'error', startedAtMs: 1000 },
+  }
+  const singleFlash = sampleStrip(flashProgram, 1, 1010, singleOpts)
+  const stateFlash = sampleStrip(flashProgram, 1, 1010, stateOpts)
+  assert.match(singleFlash[0], /^rgb\(0, 0, 0\)$/)
+  assert.match(stateFlash[0], /^rgb\(255, 22, 32\)$/)
+
+  const mono = resolvePresentation({
+    capabilities: { color: false, layout: 'point', motions: ['steady', 'breath'] },
+    presentation: null,
+    config: { colorMode: 'single', motion: 'steady', singleColor: '#FF0000', brightness: 100 },
+  })
+  const monoSample = sampleStrip(program, 1, 1000, { ...mono, brightness: 100, lampCount: 1 })[0]
+  assert.match(monoSample, /^rgb\(255, 255, 255\)$/)
+})
+
+test('attention flash dips between amber pulses so it is visible on an amber base', () => {
+  const program = {
+    ...makeProgram({ base: 'amber' }),
+    flash: { id: 1, kind: 'attention', startedAtMs: 1000 },
+  }
+  const opts = makeOptions({ colorMode: 'state', motion: 'steady' })
+  const onPulse = sampleStrip(program, 1, 1010, opts)[0]
+  const gap = sampleStrip(program, 1, 1150, opts)[0]
+  assert.match(onPulse, /^rgb\(255, 160, 18\)$/)
+  assert.notEqual(gap, onPulse)
+  assert.match(gap, /^rgb\(38, 24, [23]\)$/)
+})
+
+test('single steady busy states can blink differently; state steady busy states do not', () => {
+  const tooling = makeProgram({ base: 'cyan' })
+  const singleOpts = makeOptions({ colorMode: 'single', motion: 'steady', singleColor: '#FF0000' })
+  const stateOpts = makeOptions({ colorMode: 'state', motion: 'steady' })
+  const singleOn = sampleStrip(tooling, 1, 0, singleOpts)[0]
+  const singleOff = sampleStrip(tooling, 1, 400, singleOpts)[0]
+  const stateAt400 = sampleStrip(tooling, 1, 400, stateOpts)[0]
+  assert.match(singleOn, /^rgb\(255, 0, 0\)$/)
+  assert.match(singleOff, /^rgb\(0, 0, 0\)$/)
+  assert.match(stateAt400, /^rgb\(18, 191, 169\)$/)
+})
+
+test('breath and flow motions produce time/space variation; endings collapse inward', () => {
+  const blue = makeProgram({ base: 'blue' })
+  const breath = makeOptions({ colorMode: 'state', motion: 'breath' })
+  assert.equal(programNeedsAnimation(blue, 0, breath), true)
+  const breathA = sampleStrip(blue, 1, 0, breath)[0]
+  const breathB = sampleStrip(blue, 1, 4000, breath)[0]
+  assert.notEqual(breathA, breathB)
+
+  const flow = makeOptions({ colorMode: 'state', motion: 'flow' })
+  const flowColors = sampleStrip(blue, 5, 500, flow)
+  assert.notEqual(flowColors[1], flowColors[2])
+
+  const ending = {
+    ...createProgram(0),
+    ending: { id: 1, kind: 'green', startedAtMs: 1000 },
+  }
+  const endingOpts = makeOptions({ colorMode: 'state', motion: 'steady', lampCount: 3 })
+  const edge = sampleStrip(ending, 3, 1450, endingOpts)[0]
+  const center = sampleStrip(ending, 3, 1450, endingOpts)[1]
+  assert.match(edge, /^rgb\(0, 0, 0\)$/)
+  assert.notEqual(center, edge)
+
+  const pendingProgram = { ...createProgram(0), base: 'amber', baseChangedAtMs: -10000, pending: true, working: true }
+  const pendingFlow = makeOptions({ colorMode: 'state', motion: 'flow' })
+  const pendingA = sampleStrip(pendingProgram, 5, 0, pendingFlow)
+  const pendingB = sampleStrip(pendingProgram, 5, 1000, pendingFlow)
+  assert.equal(pendingA[0], pendingA[4]) // symmetric from both edges
+  assert.notEqual(pendingA[1], pendingA[2]) // spatial gradient
+  assert.notEqual(pendingA[2], pendingB[2]) // center changes over time
+})
+
+test('flow phase accumulates across speed changes and base changes crossfade for 520ms', () => {
+  const program = makeProgram({ base: 'blue' })
+  const flowOpts = makeOptions({ colorMode: 'state', motion: 'flow' })
+  const clock = { phase: 0, lastMs: 1000 }
+  const phase0 = advanceFlowClock(program, flowOpts, 1000, clock)
+  const phase1 = advanceFlowClock(program, flowOpts, 1100, clock)
+  const phase2 = advanceFlowClock(program, {
+    ...flowOpts,
+    scales: { ...flowOpts.scales, flowScale: 2 },
+  }, 1200, clock)
+  const expected1 = 0.4 * Math.PI * 2 * 0.1
+  const expected2 = 0.4 * Math.PI * 2 * 2 * 0.1
+  assert.ok(Math.abs((phase1 - phase0) - expected1) < 1e-9)
+  assert.ok(Math.abs((phase2 - phase1) - expected2) < 1e-9)
+
+  const crossProgram = {
+    ...makeProgram({ base: 'cyan' }),
+    prevBase: 'blue',
+    baseChangedAtMs: 1000,
+  }
+  const steady = makeOptions({ colorMode: 'state', motion: 'steady' })
+  const early = sampleStrip(crossProgram, 1, 1010, steady)[0]
+  const late = sampleStrip(crossProgram, 1, 1600, steady)[0]
+  assert.notEqual(early, late)
+  assert.match(late, /^rgb\(18, 191, 169\)$/)
+})
+
+test('idle -> base rises from black over 520ms; cold takeover ramps without dipping', () => {
+  const opts = makeOptions({ colorMode: 'state', motion: 'steady' })
+  const rising = { ...createProgram(0), base: 'blue', baseChangedAtMs: 1000 }
+  const at = ms => sampleStrip(rising, 1, 1000 + ms, opts)[0]
+  assert.match(at(0), /^rgb\(0, 0, 0\)$/)
+  assert.notEqual(at(130), at(0))
+  assert.notEqual(at(260), at(130))
+  assert.match(at(520), /^rgb\(47, 123, 255\)$/)
+  assert.notEqual(at(260), at(520))
+
+  // Steady motion alone would schedule 5 fps; an active transition must animate.
+  assert.equal(programNeedsAnimation(rising, 1010, opts), true)
+  assert.equal(programNeedsAnimation(rising, 1600, opts), false)
+
+  // Cold takeover (device was still showing onboard lighting) skips the black rise.
+  const cold = sampleStrip(rising, 1, 1010, { ...opts, idleFade: false })[0]
+  assert.match(cold, /^rgb\(47, 123, 255\)$/)
+
+  // The takeover ramp only scales the base layer, never an alert flash.
+  const flashy = { ...rising, flash: { id: 1, kind: 'error', startedAtMs: 1600 } }
+  const dimBase = sampleStrip(rising, 1, 1600, { ...opts, takeoverGain: 0.5 })[0]
+  assert.notEqual(dimBase, at(600))
+  assert.match(sampleStrip(flashy, 1, 1610, { ...opts, takeoverGain: 0.5 })[0], /^rgb\(255, 22, 32\)$/)
+
+  // Settling keeps the controller at the helm until the idle fade-out finishes.
+  assert.equal(programIsSettling({ ...createProgram(0), base: null, prevBase: 'blue', baseChangedAtMs: 1000 }, 1100), true)
+  assert.equal(programIsSettling({ ...createProgram(0), base: null, prevBase: 'blue', baseChangedAtMs: 1000 }, 1600), false)
+  assert.equal(programIsSettling({ ...createProgram(0), base: null, prevBase: null, baseChangedAtMs: 1000 }, 1100), false)
+})
+
+test('preview strip sRGB encoding keeps dim states honest', () => {
+  const program = makeProgram({ base: 'blue' })
+  const opts = makeOptions({ colorMode: 'state', motion: 'steady' })
+  assert.match(sampleStrip(program, 1, 1000, opts)[0], /^rgb\(47, 123, 255\)$/)
+  assert.match(sampleStrip(program, 1, 1000, { ...opts, encode: 'srgb' })[0], /^rgb\(118, 183, 255\)$/)
+
+  // A 15% PWM level is still clearly lit on hardware but nearly black when the
+  // same bytes are painted straight into an sRGB canvas; encoding restores it.
+  assert.match(sampleStrip(program, 1, 1000, { ...opts, takeoverGain: 0.15 })[0], /^rgb\(7, 18, 38\)$/)
+  assert.match(sampleStrip(program, 1, 1000, { ...opts, takeoverGain: 0.15, encode: 'srgb' })[0], /^rgb\(50, 77, 108\)$/)
+})
+
+test('a just-anchored base never paints a full-brightness frame when the render clock lags', () => {
+  const opts = makeOptions({ colorMode: 'state', motion: 'steady' })
+  // The Settings page anchors a preview at Date.now() while React renders with the
+  // previous rAF tick, so nowMs can be a few milliseconds behind the anchor.
+  const ahead = { ...createProgram(0), base: 'blue', baseChangedAtMs: 1010 }
+  assert.match(sampleStrip(ahead, 1, 1000, opts)[0], /^rgb\(0, 0, 0\)$/)
+  assert.equal(programNeedsAnimation(ahead, 1000, opts), true)
+  assert.equal(programIsSettling({ ...ahead, base: null, prevBase: 'blue' }, 1000), true)
+
+  // Once the clock passes the anchor the fade proceeds normally instead of jumping.
+  const mid = sampleStrip(ahead, 1, 1100, opts)[0]
+  assert.notEqual(mid, 'rgb(0, 0, 0)')
+  assert.notEqual(mid, 'rgb(47, 123, 255)')
+})
+
+test('snapshot adoption keeps the same flash id anchored and exposes ages', () => {
+  const opts = makeOptions({ colorMode: 'state', motion: 'steady' })
+  const snapshot = {
+    version: 3,
+    base: 'blue',
+    pending: false,
+    working: true,
+    flash: { id: 7, kind: 'complete', ageMs: 250 },
+    ending: null,
+  }
+  const first = programFromSnapshot(snapshot, 1000, null)
+  assert.equal(first.flash.startedAtMs, 750)
+  assert.equal(flashDurationMs('complete', opts), 520)
+  const second = programFromSnapshot(snapshot, 1400, first)
+  assert.equal(second.flash.startedAtMs, 750)
+  const out = snapshotFromProgram(second, 1600)
+  assert.equal(out.flash.id, 7)
+  assert.equal(out.flash.ageMs, 850)
+
+  const flashOnly = programFromSnapshot({ version: 3, base: null, pending: false, working: false, flash: snapshot.flash, ending: null }, 1000, null)
+  assert.equal(programIsLive(flashOnly, 850, opts), true)
+  assert.equal(programIsLive(flashOnly, 1600, opts), false)
+  const pendingPreview = previewProgram('awaiting_human', 1000)
+  assert.equal(pendingPreview.base, 'amber')
+  assert.equal(pendingPreview.pending, true)
+  assert.equal(pendingPreview.flash.kind, 'attention')
+})
+
+test('LightingDirector tracks base tones, completions, pending-only collapse, and error collision', async () => {
+  const listeners = new Map()
+  const ctx = {
+    get() { return undefined },
+    on(event, fn) {
+      const list = listeners.get(event) || []
+      list.push(fn)
+      listeners.set(event, list)
+      return () => {}
+    },
+  }
+  const emit = (event, ...args) => {
+    for (const fn of listeners.get(event) || []) fn(...args)
+  }
+
+  const director = new LightingDirector()
+  director.attach(ctx)
+  const agentA = { id: 's-a' }
+  const agentB = { id: 's-b' }
+
+  emit('agent/status', { agent: agentA, status: 'running' })
+  assert.equal(director.getProgram().base, 'blue')
+
+  let finishTool
+  const toolPromise = (listeners.get('tools/execute')[0])({}, () => new Promise((resolve) => { finishTool = resolve }))
+  assert.equal(director.getProgram().base, 'cyan')
+  finishTool({ isError: false })
+  await toolPromise
+  assert.equal(director.getProgram().base, 'blue')
+
+  emit('subagent/start', { id: 'child', parentSessionId: 's-a' })
+  assert.equal(director.getProgram().base, 'purple')
+  emit('subagent/end', { id: 'child' })
+
+  emit('agent/status', { agent: agentB, status: 'running' })
+  emit('agent/turn-stopping', { agent: agentA })
+  assert.equal(director.getProgram().flash.kind, 'complete')
+  assert.equal(director.getProgram().base, 'blue')
+
+  let resolveApproval
+  const approvalPromise = (listeners.get('approval/request')[0])(
+    { agent: agentB },
+    () => new Promise((resolve) => { resolveApproval = resolve }),
+  )
+  await new Promise(r => setTimeout(r, 5))
+  assert.equal(director.getProgram().base, 'amber')
+  assert.equal(director.getProgram().pending, true)
+  assert.equal(director.getProgram().working, true) // A is still running
+  resolveApproval('allowed-once')
+  await approvalPromise
+  assert.equal(director.getProgram().base, 'blue')
+
+  emit('agent/turn-stopping', { agent: agentA })
+  emit('agent/status', { agent: agentA, status: 'idle' })
+  emit('agent/turn-stopping', { agent: agentB })
+  emit('agent/status', { agent: agentB, status: 'idle' })
+  assert.equal(director.getProgram().base, null)
+  assert.equal(director.getProgram().ending.kind, 'green')
+
+  const director2 = new LightingDirector()
+  listeners.clear()
+  director2.attach(ctx)
+  emit('agent/status', { agent: agentA, status: 'running' })
+  emit('agent/error', { agent: agentA })
+  emit('agent/status', { agent: agentA, status: 'idle' })
+  assert.equal(director2.getProgram().flash.kind, 'error')
+  assert.equal(director2.getProgram().ending, null)
+
+  const director3 = new LightingDirector()
+  listeners.clear()
+  director3.attach(ctx)
+  emit('agent/status', { agent: agentA, status: 'running' })
+  emit('agent/turn-stopping', { agent: agentA })
+  emit('agent/status', { agent: agentA, status: 'idle' })
+  assert.equal(director3.getProgram().ending.kind, 'green')
+  emit('agent/error', { agent: agentA })
+  assert.equal(director3.getProgram().flash.kind, 'error')
+  assert.equal(director3.getProgram().ending, null)
+
+  // Subagent completion must not flash.
+  const director4 = new LightingDirector()
+  listeners.clear()
+  director4.attach(ctx)
+  emit('agent/status', { agent: agentA, status: 'running' })
+  emit('subagent/start', { id: 'child', parentSessionId: 's-a' })
+  emit('agent/turn-stopping', { agent: { id: 'child' } })
+  assert.equal(director4.getProgram().flash, null)
+
+  director.dispose()
+  director2.dispose()
+  director3.dispose()
+  director4.dispose()
+})
+
+test('a short cyan→blue tool-boundary settle prevents blue flicker between fast tools', async () => {
+  const director = new LightingDirector({ baseHoldMs: 40 })
+  director.runningByAgent.add('root')
+  director.activeTools = 1
+  director._recompute()
+  assert.equal(director.getProgram().base, 'cyan')
+  director.activeTools = 0
+  director._recompute()
+  assert.equal(director.getProgram().base, 'cyan')
+  await new Promise(resolve => setTimeout(resolve, 70))
+  assert.equal(director.getProgram().base, 'blue')
+  director.dispose()
+})
+
+test('pending-only amber farewell is not restarted after its retain window', async () => {
+  const listeners = new Map()
+  const ctx = {
+    get() { return undefined },
+    on(event, fn) {
+      const list = listeners.get(event) || []
+      list.push(fn)
+      listeners.set(event, list)
+      return () => {}
+    },
+  }
+  const emit = (event, ...args) => {
+    for (const fn of listeners.get(event) || []) fn(...args)
+  }
+  const director = new LightingDirector()
+  director.attach(ctx)
+  const agent = { id: 'solo' }
+  emit('agent/status', { agent, status: 'running' })
+
+  let resolveApproval
+  const pending = (listeners.get('approval/request')[0])(
+    { agent },
+    () => new Promise((resolve) => { resolveApproval = resolve }),
+  )
+  await new Promise(r => setTimeout(r, 5))
+  assert.equal(director.getProgram().base, null)
+  assert.equal(director.getProgram().ending.kind, 'amber')
+  const firstEndingId = director.getProgram().ending.id
+
+  // Simulate the retain window elapsing, then a benign recompute.
+  director.getProgram().ending.startedAtMs -= 5000
+  emit('agent/status', { agent: { id: 'unrelated' }, status: 'idle' })
+  assert.equal(director.getProgram().ending, null)
+  emit('agent/status', { agent: { id: 'unrelated' }, status: 'idle' })
+  assert.equal(director.getProgram().ending, null)
+  assert.ok(firstEndingId > 0)
+
+  resolveApproval('allowed-once')
+  await pending
+  director.dispose()
+})
+
+test('AuraController owns hardware for a live program and releases when the ending settles', async () => {
+  const registry = createDefaultDriverRegistry()
+  const desc = {
+    vendorId: 0x3854,
+    productId: 0x0303,
+    productName: 'MADE90 24-2.4G',
+    usagePage: 0xff60,
+    usage: 0x61,
+    interfaceNumber: 2,
+  }
+  let activeIntervals = 0
+  const port = new MockHidPort(desc)
+  const controller = new AuraController({
+    registry,
+    discoverPorts: async () => [{
+      key: 'mock:1',
+      descriptor: desc,
+      open: async () => {
+        port.closed = false
+        return port
+      },
+    }],
+    scheduleInterval(fn, ms) {
+      activeIntervals++
+      const id = setInterval(fn, ms)
+      id.unref?.()
+      return () => {
+        activeIntervals--
+        clearInterval(id)
+      }
+    },
+  })
+
+  try {
+    await controller.configure({ enabled: true, zones: ['ambient'], brightness: 80, colorMode: 'state', motion: 'steady', idleHoldMs: 0 })
+    await controller.scanNow()
+    assert.equal(activeIntervals, 0)
+    assert.equal(controller.snapshot().detected, true)
+    assert.equal(controller.snapshot().connected, false)
+
+    controller.setProgram(makeProgram({ base: 'blue' }))
+    assert.ok(activeIntervals >= 1)
+    await new Promise(r => setTimeout(r, 120))
+    assert.equal(controller.snapshot().connected, true)
+    assert.equal(controller.snapshot().lighting.base, 'blue')
+
+    controller.setProgram(createProgram(Date.now()))
+    await new Promise(r => setTimeout(r, 140))
+    assert.equal(activeIntervals, 0)
+    assert.equal(controller.snapshot().connected, false)
+    assert.equal(controller.snapshot().detected, true)
+
+    controller.preview('awaiting_human', 500)
+    assert.equal(controller.snapshot().activeState.kind, 'awaiting_human')
+    await new Promise(r => setTimeout(r, 580))
+    assert.equal(controller.snapshot().activeState.kind, 'idle')
+  } finally {
+    await controller.dispose()
+  }
+})
+
+test('controller releases a stale sink when the HID path changes after sleep', async () => {
+  const desc = {
+    vendorId: 0x3854,
+    productId: 0x0303,
+    productName: 'MADE90 24-2.4G',
+    usagePage: 0xff60,
+    usage: 0x61,
+    interfaceNumber: 2,
+  }
+  const oldPort = new MockHidPort(desc)
+  const newPort = new MockHidPort(desc)
+  let key = 'mock:old'
+  let opens = 0
+  const controller = new AuraController({
+    registry: createDefaultDriverRegistry(),
+    discoverPorts: async () => [{
+      key,
+      descriptor: desc,
+      open: async () => {
+        opens++
+        return key === 'mock:old' ? oldPort : newPort
+      },
+    }],
+    scheduleInterval(fn, ms) {
+      const id = setInterval(fn, ms)
+      id.unref?.()
+      return () => clearInterval(id)
+    },
+  })
+
+  try {
+    await controller.configure({ enabled: true, zones: ['ambient'], colorMode: 'state', motion: 'steady' })
+    controller.setProgram(makeProgram({ base: 'blue' }))
+    await new Promise(r => setTimeout(r, 120))
+    assert.equal(opens, 1)
+    assert.equal(oldPort.closed, false)
+
+    key = 'mock:new'
+    await controller.scanNow()
+    assert.equal(opens, 2)
+    assert.equal(oldPort.closed, true)
+    assert.equal(newPort.closed, false)
+    assert.equal(controller.snapshot().devices[0].key, 'mock:new')
+  } finally {
+    await controller.dispose()
+  }
+})
+
+function makeRecordingController() {
+  const frames = []
+  const state = { released: false, closed: false }
+  const desc = {
+    vendorId: 0x1209,
+    productId: 0x0001,
+    productName: 'Recording strip',
+    usagePage: 0xff60,
+    usage: 0x61,
+    interfaceNumber: 1,
+  }
+  const driver = {
+    id: 'recording-line',
+    displayName: 'Recording line',
+    filters: [],
+    capabilities: {
+      zones: ['ambient'],
+      color: true,
+      layout: 'line',
+      motions: ['steady'],
+      maxFps: 60,
+      keepAliveMs: 1000,
+    },
+    presentation: null,
+    match: () => true,
+    getLamps: () => [{ id: 0, u: 0, v: 0.5 }, { id: 1, u: 1, v: 0.5 }],
+    async acquire() { return {} },
+    async render(_session, buffer) { frames.push(Array.from(buffer)) },
+    async release() { state.released = true },
+  }
+  const port = { info: desc, async close() { state.closed = true } }
+  const controller = new AuraController({
+    registry: new DriverRegistry([driver]),
+    discoverPorts: async () => [{ key: 'mock:recording', descriptor: desc, open: async () => port }],
+    scheduleInterval(fn, ms) {
+      const id = setInterval(fn, ms)
+      id.unref?.()
+      return () => clearInterval(id)
+    },
+  })
+  return { controller, frames, state }
+}
+
+test('idle hold keeps the HID handle warm, then releases when the window elapses', async () => {
+  const { controller, state } = makeRecordingController()
+  try {
+    await controller.configure({
+      enabled: true,
+      zones: ['ambient'],
+      brightness: 100,
+      colorMode: 'state',
+      motion: 'steady',
+      idleHoldMs: 500,
+    })
+    controller.setProgram(makeProgram({ base: 'blue' }))
+    await new Promise(r => setTimeout(r, 120))
+    assert.equal(controller.snapshot().connected, true)
+
+    controller.setProgram(createProgram(Date.now()))
+    await new Promise(r => setTimeout(r, 100))
+    assert.equal(controller.snapshot().connected, true, 'handle stays warm inside the idle window')
+
+    // 500ms idle hold + up to one 200ms tick + the 3x55ms farewell.
+    await new Promise(r => setTimeout(r, 1500))
+    assert.equal(controller.snapshot().connected, false)
+    assert.equal(state.released, true)
+  } finally {
+    await controller.dispose()
+  }
+})
+
+test('disabling sync dims the live frame in three steps before releasing', async () => {
+  const { controller, frames, state } = makeRecordingController()
+  try {
+    await controller.configure({
+      enabled: true,
+      zones: ['ambient'],
+      brightness: 100,
+      colorMode: 'state',
+      motion: 'steady',
+      idleHoldMs: 0,
+    })
+    controller.setProgram(makeProgram({ base: 'blue' }))
+    await new Promise(r => setTimeout(r, 320))
+    const peak = Math.max(...frames.at(-1))
+    assert.ok(peak > 200, `expected a lit frame before release, got ${peak}`)
+
+    await controller.configure({ enabled: false })
+    assert.equal(controller.snapshot().connected, false)
+    assert.equal(state.released, true)
+
+    const tail = frames.slice(-3).map(frame => Math.max(...frame))
+    assert.equal(tail[2], 0)
+    assert.ok(tail[1] < tail[0], 'farewell must fade monotonically')
+    assert.ok(tail[0] <= peak)
+  } finally {
+    await controller.dispose()
+  }
+})
+
+test('clearing a preview fades the previous colour out instead of cutting to black', async () => {
+  const { controller, frames } = makeRecordingController()
+  try {
+    await controller.configure({
+      enabled: true,
+      zones: ['ambient'],
+      brightness: 100,
+      colorMode: 'state',
+      motion: 'steady',
+      idleHoldMs: 0,
+    })
+    controller.setProgram(createProgram(Date.now()))
+    controller.preview('streaming', 5000)
+    await new Promise(r => setTimeout(r, 700))
+    const lit = Math.max(...frames.at(-1))
+    assert.ok(lit > 150, `expected a lit preview frame, got ${lit}`)
+
+    controller.clearPreview()
+    const retiring = controller._effectiveProgram(Date.now())
+    assert.equal(retiring.base, null)
+    assert.equal(retiring.prevBase, 'blue')
+    assert.equal(programIsSettling(retiring, Date.now()), true)
+
+    await new Promise(r => setTimeout(r, 120))
+    const fading = Math.max(...frames.at(-1))
+    assert.ok(fading < lit, `expected the hand-off to dim, got ${fading} vs ${lit}`)
+  } finally {
+    await controller.dispose()
+  }
+})
+
+test('steady mode animates a base transition then downshifts to the steady cadence', async () => {
+  const { controller } = makeRecordingController()
+  try {
+    await controller.configure({
+      enabled: true,
+      zones: ['ambient'],
+      brightness: 100,
+      colorMode: 'state',
+      motion: 'steady',
+      fps: 45,
+      idleHoldMs: 0,
+    })
+    controller.setProgram({ ...makeProgram({ base: 'cyan' }), prevBase: 'blue', baseChangedAtMs: Date.now() })
+    await new Promise(r => setTimeout(r, 90))
+    assert.ok(controller.currentIntervalMs <= 40, `expected animation cadence, got ${controller.currentIntervalMs}`)
+
+    await new Promise(r => setTimeout(r, 700))
+    assert.equal(controller.currentIntervalMs, 200, 'steady cadence resumes after the crossfade')
+  } finally {
+    await controller.dispose()
+  }
+})
+
+test('a failed HID handshake closes the port so the keyboard can be re-acquired', async () => {
+  const desc = {
+    vendorId: 0x1209,
+    productId: 0x0002,
+    productName: 'Flaky strip',
+    usagePage: 0xff60,
+    usage: 0x61,
+    interfaceNumber: 1,
+  }
+  const state = { opens: 0, closes: 0, fail: true }
+  const port = { info: desc, async close() { state.closes++ } }
+  const driver = {
+    id: 'flaky-line',
+    displayName: 'Flaky line',
+    filters: [],
+    capabilities: { zones: ['ambient'], color: true, layout: 'line', motions: ['steady'], maxFps: 60, keepAliveMs: null },
+    presentation: null,
+    match: () => true,
+    getLamps: () => [{ id: 0, u: 0, v: 0.5 }],
+    async acquire() {
+      // Mirrors a sleeping MADE90: the takeover times out.
+      if (state.fail) throw new Error('MelGeek wireless ACK timeout for command 0x85')
+      return {}
+    },
+    async render() {},
+    async release() {},
+  }
+  const controller = new AuraController({
+    registry: new DriverRegistry([driver]),
+    discoverPorts: async () => [{
+      key: 'mock:flaky',
+      descriptor: desc,
+      open: async () => {
+        state.opens++
+        return port
+      },
+    }],
+    scheduleInterval() { return () => {} },
+  })
+  try {
+    await controller.configure({ enabled: true, zones: ['ambient'], colorMode: 'state', motion: 'steady', idleHoldMs: 0 })
+    controller.setProgram(makeProgram({ base: 'blue' }))
+    await new Promise(r => setTimeout(r, 60))
+    assert.ok(state.opens >= 1)
+    assert.equal(state.closes, state.opens, 'every failed open must be closed again')
+    assert.match(controller.snapshot().lastError, /timeout/i)
+    assert.equal(controller.snapshot().connected, false)
+
+    state.fail = false
+    await controller.scanNow()
+    assert.equal(controller.snapshot().connected, true)
+  } finally {
+    await controller.dispose()
+  }
+})
+
+test('a failed HID write hands the keyboard back before closing the port', async () => {
+  const desc = {
+    vendorId: 0x1209,
+    productId: 0x0003,
+    productName: 'Flaky render strip',
+    usagePage: 0xff60,
+    usage: 0x61,
+    interfaceNumber: 1,
+  }
+  const state = { opens: 0, closes: 0, releases: 0, renderError: true }
+  const port = {
+    info: desc,
+    closed: false,
+    async close() {
+      if (!this.closed) {
+        this.closed = true
+        state.closes++
+      }
+    },
+  }
+  const driver = {
+    id: 'flaky-render-line',
+    displayName: 'Flaky render line',
+    filters: [],
+    capabilities: { zones: ['ambient'], color: true, layout: 'line', motions: ['steady'], maxFps: 60, keepAliveMs: null },
+    presentation: null,
+    match: () => true,
+    getLamps: () => [{ id: 0, u: 0, v: 0.5 }],
+    async acquire() { return {} },
+    async render() {
+      if (state.renderError) throw new Error('HID write failed mid-frame')
+    },
+    async release() {
+      state.releases++
+      await port.close()
+    },
+  }
+  const controller = new AuraController({
+    registry: new DriverRegistry([driver]),
+    discoverPorts: async () => [{
+      key: 'mock:flaky-render',
+      descriptor: desc,
+      open: async () => {
+        state.opens++
+        return port
+      },
+    }],
+    scheduleInterval(fn, ms) {
+      const id = setInterval(fn, ms)
+      id.unref?.()
+      return () => clearInterval(id)
+    },
+  })
+  try {
+    await controller.configure({ enabled: true, zones: ['ambient'], colorMode: 'state', motion: 'steady', idleHoldMs: 0 })
+    controller.setProgram(makeProgram({ base: 'blue' }))
+    await new Promise(r => setTimeout(r, 80))
+
+    assert.equal(controller.snapshot().connected, false)
+    assert.match(controller.snapshot().lastError, /HID write failed/)
+    assert.equal(state.releases, 1, 'a failed write must attempt a best-effort hand-back')
+    assert.equal(port.closed, true)
+    assert.equal(state.closes, 1)
+
+    state.renderError = false
+    await controller.scanNow()
+    assert.equal(state.opens, 2)
+    assert.equal(controller.snapshot().connected, true)
+  } finally {
+    await controller.dispose()
+  }
+})
+
+test('release waits for an in-flight HID write instead of overlapping it', async () => {
+  const desc = {
+    vendorId: 0x1209,
+    productId: 0x0004,
+    productName: 'Slow render strip',
+    usagePage: 0xff60,
+    usage: 0x61,
+    interfaceNumber: 1,
+  }
+  const renderDelayMs = 120
+  const events = []
+  const state = { active: 0, maxActive: 0, releases: 0, releaseSawActive: false }
+  const port = { info: desc, closed: false, async close() { this.closed = true } }
+  const driver = {
+    id: 'slow-render-line',
+    displayName: 'Slow render line',
+    filters: [],
+    capabilities: { zones: ['ambient'], color: true, layout: 'line', motions: ['steady', 'breath'], maxFps: 60, keepAliveMs: null },
+    presentation: null,
+    match: () => true,
+    getLamps: () => [{ id: 0, u: 0, v: 0.5 }, { id: 1, u: 1, v: 0.5 }],
+    async acquire() { return {} },
+    async render() {
+      state.active++
+      state.maxActive = Math.max(state.maxActive, state.active)
+      events.push('render:start')
+      await new Promise(r => setTimeout(r, renderDelayMs))
+      events.push('render:end')
+      state.active--
+    },
+    async release() {
+      state.releases++
+      if (state.active > 0) state.releaseSawActive = true
+      events.push('release')
+      await port.close()
+    },
+  }
+  const controller = new AuraController({
+    registry: new DriverRegistry([driver]),
+    discoverPorts: async () => [{
+      key: 'mock:slow-render',
+      descriptor: desc,
+      open: async () => port,
+    }],
+    scheduleInterval(fn, ms) {
+      const id = setInterval(fn, ms)
+      id.unref?.()
+      return () => clearInterval(id)
+    },
+  })
+  try {
+    await controller.configure({
+      enabled: true,
+      zones: ['ambient'],
+      brightness: 100,
+      colorMode: 'state',
+      motion: 'breath',
+      fps: 60,
+      idleHoldMs: 0,
+    })
+    controller.setProgram(makeProgram({ base: 'blue' }))
+    for (let i = 0; i < 100 && !events.includes('render:start'); i++) {
+      await new Promise(r => setTimeout(r, 5))
+    }
+    assert.ok(events.includes('render:start'), 'expected a render to start')
+
+    await controller.configure({ enabled: false })
+
+    assert.equal(state.maxActive, 1, 'release must not overlap an in-flight write')
+    assert.equal(state.releaseSawActive, false, 'release must run after the write settles')
+    assert.equal(state.releases, 1)
+    assert.ok(events.lastIndexOf('release') > events.lastIndexOf('render:end'))
+  } finally {
+    await controller.dispose()
+  }
+})
+
+test('Host plugin registers route + aura_control tool, normalizes mode config, and previews under the new program model', async () => {
+  let registeredRoute = null
+  let registeredTool = null
+  let diskWrites = 0
+  const cleanups = []
+
+  const mockEditor = {
+    async edit(_entry, change) {
+      diskWrites++
+      change({}, {})
+    },
+  }
+
+  const mockCtx = {
+    fiber: { entry: { id: 'dsh-aura' } },
+    get(key) { return key === 'configEditor' ? mockEditor : undefined },
+    on() { return () => {} },
+    effect(fn) {
+      const cleanup = fn()
+      if (typeof cleanup === 'function') cleanups.push(cleanup)
+      return () => {}
+    },
+    inject(deps, cb) {
+      if (deps[0] === 'connection') {
+        cb({
+          effect: mockCtx.effect,
+          connection: {
+            fetch: {
+              register(route) {
+                registeredRoute = route
+                return async () => {}
+              },
+            },
+          },
+        })
+      } else if (deps[0] === 'tools') {
+        cb({
+          effect: mockCtx.effect,
+          tools: {
+            register(def) {
+              registeredTool = def
+              return () => {}
+            },
+          },
+        })
+      }
+    },
+  }
+
+  const volatileConfig = HostConfigSchema({ brightness: 65, fps: 60, colorMode: 'single', motion: 'breath', singleColor: '#123456', transportMode: 'webhid' })
+  assert.equal(typeof volatileConfig.singleColor.get, 'function')
+  assert.equal(volatileConfig.singleColor.get(), '#123456')
+
+  applyHostPlugin(mockCtx, volatileConfig)
+  assert.ok(registeredRoute)
+  assert.equal(registeredRoute.path, '/api/dsh-aura')
+  assert.ok(registeredTool)
+  assert.equal(registeredTool.name, 'aura_control')
+
+  const getRes = await registeredRoute.fetch(new Request('http://127.0.0.1/api/dsh-aura?since=0'))
+  const getJson = await getRes.json()
+  assert.equal(getJson.ok, true)
+  assert.equal(getJson.config.brightness, 65)
+  assert.equal(getJson.config.fps, 60)
+  assert.equal(getJson.config.colorMode, 'single')
+  assert.equal(getJson.config.motion, 'breath')
+  assert.ok(getJson.lighting)
+  assert.ok(Array.isArray(getJson.drivers))
+  assert.ok(getJson.drivers.some(d => d.id === 'melgeek-made90'))
+  assert.ok(getJson.drivers.find(d => d.id === 'melgeek-made90').capabilities.motions.includes('flow'))
+
+  const cfgRes = await registeredTool.execute({ action: 'configure', colorMode: 'state', motion: 'flow', blinkScale: 1.5 })
+  assert.equal(cfgRes.config.colorMode, 'state')
+  assert.equal(cfgRes.config.motion, 'flow')
+  assert.equal(cfgRes.config.blinkScale, 1.5)
+  assert.equal(cfgRes.config.fps, 60)
+  assert.equal(diskWrites, 0)
+
+  const toolRes = await registeredTool.execute({ action: 'preview', effect: 'completed', durationMs: 600 })
+  assert.equal(toolRes.ok, true)
+  assert.equal(toolRes.lighting.flash.kind, 'complete')
+  assert.equal(toolRes.state.kind, 'completed')
+  assert.equal(diskWrites, 0)
+
+  const normalized = normalizeAuraConfig({ idleBehavior: 'dim', motion: 'nonsense', blinkScale: 9 })
+  assert.equal('idleBehavior' in normalized, false)
+  assert.equal(normalized.motion, 'auto')
+  assert.equal(normalized.blinkScale, 2)
+
+  const root = process.cwd()
+  for (const rel of ['icon.svg', 'client.js', 'cordis.patch.yml', 'locale/zh.json', 'locale/en.json', 'docs/DETAIL.md', 'docs/DETAIL.zh.md', 'docs/preview.svg']) {
+    assert.equal(fs.existsSync(path.join(root, rel)), true, `Missing required package file: ${rel}`)
+  }
+
+  for (const cleanup of cleanups) {
+    await cleanup()
+  }
+})
+
+let passed = 0
+for (const s of suites) {
+  try {
+    await s.fn()
+    passed++
+    console.log(`  ✓ ${s.name}`)
+  } catch (err) {
+    console.error(`  ✗ ${s.name}`)
+    console.error(err)
+    process.exitCode = 1
+    break
+  }
+}
+if (!process.exitCode) {
+  console.log(`\nAll ${passed}/${suites.length} test suites passed.`)
+}

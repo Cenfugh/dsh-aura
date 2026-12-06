@@ -1,0 +1,3 @@
+# Keep the committed browser bundle byte-identical to the Linux build output.
+* text=auto eol=lf
+client.js linguist-generated=true
