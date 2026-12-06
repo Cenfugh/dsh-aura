@@ -1,0 +1,63 @@
+name: Release
+
+# Publishing requires npm trusted publishing for this repository and workflow:
+#   npm trust github dsh-aura --file release.yml --repo Cenfugh/dsh-aura --allow-publish
+# The first release can be published manually; this workflow skips a version
+# that already exists on npm, so the tag can be pushed afterwards safely.
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: npm-release
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.9.0'
+          registry-url: 'https://registry.npmjs.org'
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci --ignore-scripts
+
+      - name: Verify tag matches package.json
+        run: |
+          VERSION=$(node -p "require('./package.json').version")
+          if [ "v$VERSION" != "$GITHUB_REF_NAME" ]; then
+            echo "Tag $GITHUB_REF_NAME does not match package.json version $VERSION" >&2
+            exit 1
+          fi
+
+      - name: Run unit tests
+        run: npm test
+
+      - name: Run lighting invariants
+        run: npm run simulate:check
+
+      - name: Check whether this version is already on npm
+        id: npm_version
+        run: |
+          NAME=$(node -p "require('./package.json').name")
+          VERSION=$(node -p "require('./package.json').version")
+          if npm view "$NAME@$VERSION" version >/dev/null 2>&1; then
+            echo "published=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "published=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Publish to npm
+        if: steps.npm_version.outputs.published != 'true'
+        run: npm publish --access public --provenance

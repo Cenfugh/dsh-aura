@@ -6,6 +6,7 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-0969da.svg)](./LICENSE)
 [![CI](https://github.com/Cenfugh/dsh-aura/actions/workflows/ci.yml/badge.svg)](https://github.com/Cenfugh/dsh-aura/actions/workflows/ci.yml)
+[![npm](https://img.shields.io/npm/v/dsh-aura.svg)](https://www.npmjs.com/package/dsh-aura)
 
 ![dsh-aura 预览](./docs/preview.svg)
 
@@ -75,16 +76,16 @@
 
 > **要求**：DSH `>=0.2.2-rc.5 <0.3.0`。DSH 自身要求 Node `>=24.9.0`；本包的 `engines.node` 下界是 `>=20.10.0`（第一个支持 JSON import attributes 的 Node 版本），因此独立的 `dsh-aura/core` 也可以嵌入 Node 20.10+ 项目。
 
-> **npm 状态**：`dsh-aura` 尚未发布到 npm。目前请从本地 checkout 安装。
-
 ```bash
-git clone https://github.com/Cenfugh/dsh-aura.git
-
-# 然后把插件管理器指向这个 checkout：
-dsh plugin --profile web add /absolute/path/to/dsh-aura
+# 从 npm 安装（0.2.5+）
+dsh plugin --profile web add dsh-aura
 
 # DSH Desktop 使用 "desktop" profile：
-dsh plugin --profile desktop add /absolute/path/to/dsh-aura
+dsh plugin --profile desktop add dsh-aura
+
+# 或者从本地 checkout 安装：
+git clone https://github.com/Cenfugh/dsh-aura.git
+dsh plugin --profile web add /absolute/path/to/dsh-aura
 ```
 
 > **`node-hid` 预编译包**：安装时 DSH Plugin Manager 可能会要求你批准 `node-hid` 的安装检查（`pkg-prebuilds-verify`）。它会验证随包提供的 N-API 预编译二进制，不需要本地 C++ 编译器。即使跳过，Host 的 `node-hid` 通道不可用，浏览器 WebHID 仍然可以工作。

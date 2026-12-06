@@ -6,6 +6,7 @@ English | [中文](README.md)
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-0969da.svg)](./LICENSE)
 [![CI](https://github.com/Cenfugh/dsh-aura/actions/workflows/ci.yml/badge.svg)](https://github.com/Cenfugh/dsh-aura/actions/workflows/ci.yml)
+[![npm](https://img.shields.io/npm/v/dsh-aura.svg)](https://www.npmjs.com/package/dsh-aura)
 
 ![dsh-aura preview](./docs/preview.svg)
 
@@ -75,16 +76,16 @@ The Settings page exposes colour mode, motion, single colour, brightness, animat
 
 > **Requirements**: DSH `>=0.2.2-rc.5 <0.3.0`. DSH itself requires Node `>=24.9.0`; this package's own `engines.node` floor is `>=20.10.0` (the first Node release with JSON import attributes), so the standalone `dsh-aura/core` export can also be embedded in Node 20.10+ projects.
 
-> **npm status**: `dsh-aura` is not published on npm yet. Install from a local checkout for now.
-
 ```bash
-git clone https://github.com/Cenfugh/dsh-aura.git
-
-# Then install the checkout:
-dsh plugin --profile web add /absolute/path/to/dsh-aura
+# From npm (0.2.5+)
+dsh plugin --profile web add dsh-aura
 
 # DSH Desktop uses the "desktop" profile:
-dsh plugin --profile desktop add /absolute/path/to/dsh-aura
+dsh plugin --profile desktop add dsh-aura
+
+# Or from a local checkout:
+git clone https://github.com/Cenfugh/dsh-aura.git
+dsh plugin --profile web add /absolute/path/to/dsh-aura
 ```
 
 > **`node-hid` prebuilds**: During installation, DSH Plugin Manager may ask you to approve `node-hid`'s install check (`pkg-prebuilds-verify`). It verifies the bundled N-API prebuilt binary without a local C++ compiler. If you skip it, the Host `node-hid` channel is unavailable, but browser WebHID still works.

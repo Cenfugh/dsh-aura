@@ -2,6 +2,17 @@
 
 All notable changes to this project are documented in this file. The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project follows [Semantic Versioning](https://semver.org/). While pre-1.0, minor versions may include breaking changes.
 
+## [0.2.5] - 2026-12-07
+
+### Added
+
+- Chinese README is now the default; English remains available as `README.en.md`.
+- Tag-triggered npm release workflow with provenance and a duplicate-version guard.
+
+### Changed
+
+- Installation docs lead with the npm package name; local checkout and GitHub install remain fallbacks.
+
 ## [0.2.4] - 2026-12-06
 
 ### Added
