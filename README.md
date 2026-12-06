@@ -1,5 +1,7 @@
 # dsh-aura
 
+English | [中文](README.zh.md)
+
 **Driverless ambient peripheral lighting sync for [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) (`dsh`)** — plus a standalone, zero-framework Raw HID lighting core (`dsh-aura/core`).
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-0969da.svg)](./LICENSE)
