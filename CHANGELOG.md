@@ -2,6 +2,12 @@
 
 All notable changes to this project are documented in this file. The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project follows [Semantic Versioning](https://semver.org/). While pre-1.0, minor versions may include breaking changes.
 
+## [0.2.6] - 2026-12-07
+
+### Fixed
+
+- Raise the `@deepseek-ai/schemastery` floor to `^3.19.0`. The previous `^3.18.1` range admitted 3.18.1/3.18.2, whose `Schema` has no `.volatile()`; a profile whose lockfile still resolved 3.18.2 failed at import with `TypeError: Schema.boolean(...).default(...).volatile is not a function`, leaving `dsh-aura` unmounted (`fiberPhase: null`). Fresh installs that already resolved 3.19.0 are unaffected.
+
 ## [0.2.5] - 2026-12-07
 
 ### Added
