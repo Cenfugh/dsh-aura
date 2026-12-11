@@ -1083,23 +1083,16 @@ test('release waits for an in-flight HID write instead of overlapping it', async
   }
 })
 
-test('Host plugin registers route + aura_control tool, normalizes mode config, and previews under the new program model', async () => {
-  let registeredRoute = null
-  let registeredTool = null
-  let diskWrites = 0
-  const cleanups = []
-
-  const mockEditor = {
-    async edit(_entry, change) {
-      diskWrites++
-      change({}, {})
+function createHostMock(entryId, editor, cleanups) {
+  const refs = { route: null, tool: null }
+  const handlers = new Map()
+  const ctx = {
+    fiber: { entry: { id: entryId, options: { id: entryId } } },
+    get(key) { return key === 'configEditor' ? editor : undefined },
+    on(event, fn) {
+      handlers.set(event, fn)
+      return () => {}
     },
-  }
-
-  const mockCtx = {
-    fiber: { entry: { id: 'dsh-aura' } },
-    get(key) { return key === 'configEditor' ? mockEditor : undefined },
-    on() { return () => {} },
     effect(fn) {
       const cleanup = fn()
       if (typeof cleanup === 'function') cleanups.push(cleanup)
@@ -1108,11 +1101,11 @@ test('Host plugin registers route + aura_control tool, normalizes mode config, a
     inject(deps, cb) {
       if (deps[0] === 'connection') {
         cb({
-          effect: mockCtx.effect,
+          effect: ctx.effect,
           connection: {
             fetch: {
               register(route) {
-                registeredRoute = route
+                refs.route = route
                 return async () => {}
               },
             },
@@ -1120,10 +1113,10 @@ test('Host plugin registers route + aura_control tool, normalizes mode config, a
         })
       } else if (deps[0] === 'tools') {
         cb({
-          effect: mockCtx.effect,
+          effect: ctx.effect,
           tools: {
             register(def) {
-              registeredTool = def
+              refs.tool = def
               return () => {}
             },
           },
@@ -1131,18 +1124,39 @@ test('Host plugin registers route + aura_control tool, normalizes mode config, a
       }
     },
   }
+  return { ctx, refs, handlers }
+}
+
+function postAura(route, payload) {
+  return route.fetch(new Request('http://127.0.0.1/api/dsh-aura', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(payload),
+  }))
+}
+
+test('Host plugin registers route + aura_control tool, normalizes mode config, and previews under the new program model', async () => {
+  const cleanups = []
+  let diskWrites = 0
+  const mockEditor = {
+    async edit(_entry, change) {
+      diskWrites++
+      return change({}, {})
+    },
+  }
+  const { ctx, refs } = createHostMock('dsh-aura', mockEditor, cleanups)
 
   const volatileConfig = HostConfigSchema({ brightness: 65, fps: 60, colorMode: 'single', motion: 'breath', singleColor: '#123456', transportMode: 'webhid' })
   assert.equal(typeof volatileConfig.singleColor.get, 'function')
   assert.equal(volatileConfig.singleColor.get(), '#123456')
 
-  applyHostPlugin(mockCtx, volatileConfig)
-  assert.ok(registeredRoute)
-  assert.equal(registeredRoute.path, '/api/dsh-aura')
-  assert.ok(registeredTool)
-  assert.equal(registeredTool.name, 'aura_control')
+  applyHostPlugin(ctx, volatileConfig)
+  assert.ok(refs.route)
+  assert.equal(refs.route.path, '/api/dsh-aura')
+  assert.ok(refs.tool)
+  assert.equal(refs.tool.name, 'aura_control')
 
-  const getRes = await registeredRoute.fetch(new Request('http://127.0.0.1/api/dsh-aura?since=0'))
+  const getRes = await refs.route.fetch(new Request('http://127.0.0.1/api/dsh-aura?since=0'))
   const getJson = await getRes.json()
   assert.equal(getJson.ok, true)
   assert.equal(getJson.config.brightness, 65)
@@ -1153,19 +1167,45 @@ test('Host plugin registers route + aura_control tool, normalizes mode config, a
   assert.ok(Array.isArray(getJson.drivers))
   assert.ok(getJson.drivers.some(d => d.id === 'melgeek-made90'))
   assert.ok(getJson.drivers.find(d => d.id === 'melgeek-made90').capabilities.motions.includes('flow'))
+  assert.equal(getJson.persist.dirty, false)
+  assert.equal(getJson.persist.error, null)
 
-  const cfgRes = await registeredTool.execute({ action: 'configure', colorMode: 'state', motion: 'flow', blinkScale: 1.5 })
+  const cfgRes = await refs.tool.execute({ action: 'configure', colorMode: 'state', motion: 'flow', blinkScale: 1.5 })
   assert.equal(cfgRes.config.colorMode, 'state')
   assert.equal(cfgRes.config.motion, 'flow')
   assert.equal(cfgRes.config.blinkScale, 1.5)
   assert.equal(cfgRes.config.fps, 60)
-  assert.equal(diskWrites, 0)
+  assert.equal(cfgRes.persisted, true)
+  assert.equal(cfgRes.queued, false)
+  assert.equal(cfgRes.persist.dirty, false)
+  assert.ok(cfgRes.persist.lastSavedAt > 0)
+  assert.equal(diskWrites, 1)
 
-  const toolRes = await registeredTool.execute({ action: 'preview', effect: 'completed', durationMs: 600 })
+  const toolRes = await refs.tool.execute({ action: 'preview', effect: 'completed', durationMs: 600 })
   assert.equal(toolRes.ok, true)
   assert.equal(toolRes.lighting.flash.kind, 'complete')
   assert.equal(toolRes.state.kind, 'completed')
-  assert.equal(diskWrites, 0)
+  assert.equal(diskWrites, 1)
+
+  // The tool writes immediately; the HTTP path used by the settings sliders
+  // keeps the debounce and reports the write as queued.
+  const sliderRes = await postAura(refs.route, { action: 'configure', brightness: 52 })
+  const sliderJson = await sliderRes.json()
+  assert.equal(sliderJson.ok, true)
+  assert.equal(sliderJson.persisted, false)
+  assert.equal(sliderJson.queued, true)
+  assert.equal(sliderJson.persist.dirty, true)
+  assert.equal(sliderJson.config.brightness, 52)
+  assert.equal(diskWrites, 1)
+
+  await new Promise(resolve => setTimeout(resolve, 1700))
+  assert.equal(diskWrites, 2)
+
+  const afterRes = await refs.route.fetch(new Request('http://127.0.0.1/api/dsh-aura?since=0'))
+  const afterJson = await afterRes.json()
+  assert.equal(afterJson.persist.dirty, false)
+  assert.equal(afterJson.persist.error, null)
+  assert.ok(afterJson.persist.lastSavedAt > 0)
 
   const normalized = normalizeAuraConfig({ idleBehavior: 'dim', motion: 'nonsense', blinkScale: 9 })
   assert.equal('idleBehavior' in normalized, false)
@@ -1180,6 +1220,140 @@ test('Host plugin registers route + aura_control tool, normalizes mode config, a
   for (const cleanup of cleanups) {
     await cleanup()
   }
+})
+
+test('Host persistence reports an editor rejection instead of claiming success', async () => {
+  const cleanups = []
+  let writes = 0
+  const editor = {
+    async edit(_entry, change) {
+      writes++
+      if (writes === 2) throw new Error('overridden by a home patch')
+      return change({}, {})
+    },
+  }
+  const { ctx, refs } = createHostMock('dsh-aura-fail', editor, cleanups)
+  applyHostPlugin(ctx, HostConfigSchema({ brightness: 65, transportMode: 'webhid' }))
+
+  const ok = await refs.tool.execute({ action: 'configure', colorMode: 'state' })
+  assert.equal(ok.persisted, true)
+  assert.equal(writes, 1)
+
+  const bad = await refs.tool.execute({ action: 'configure', colorMode: 'single' })
+  assert.equal(bad.ok, true)
+  assert.equal(bad.persisted, false)
+  assert.equal(bad.queued, false)
+  assert.match(bad.persist.error, /home patch/)
+  assert.equal(bad.persist.dirty, true)
+  assert.equal(writes, 2)
+
+  for (const cleanup of cleanups) await cleanup()
+})
+
+test('Host persistence finishes a queued write after the plugin is re-applied', async () => {
+  const id = 'dsh-aura-recover'
+  const cleanupsA = []
+  const editorA = { async edit(_entry, change) { return change({}, {}) } }
+  const a = createHostMock(id, editorA, cleanupsA)
+  applyHostPlugin(a.ctx, HostConfigSchema({ brightness: 40, transportMode: 'webhid' }))
+
+  const queuedRes = await postAura(a.refs.route, { action: 'configure', brightness: 42 })
+  const queued = await queuedRes.json()
+  assert.equal(queued.queued, true)
+  assert.equal(queued.persisted, false)
+
+  for (const cleanup of cleanupsA) await cleanup()
+
+  const cleanupsB = []
+  let recovered = null
+  let currentCtx = null
+  const editorB = {
+    async edit(_entry, change) {
+      assert.equal(currentCtx?.fiber?.state, 2)
+      recovered = change({}, {})
+      return recovered
+    },
+  }
+  const b = createHostMock(id, editorB, cleanupsB)
+  currentCtx = b.ctx
+  b.ctx.fiber.state = 1
+  applyHostPlugin(b.ctx, HostConfigSchema({ brightness: 40, transportMode: 'webhid' }))
+  b.ctx.fiber.state = 2
+  await new Promise(resolve => setTimeout(resolve, 10))
+  assert.equal(recovered?.brightness, 42)
+
+  for (const cleanup of cleanupsB) await cleanup()
+})
+
+test('Host persistence keeps an external edit that lands inside the write window', async () => {
+  const cleanups = []
+  let externalFps = 30
+  const rawConfig = {
+    brightness: { get: () => 40 },
+    fps: { get: () => externalFps },
+    transportMode: { get: () => 'webhid' },
+  }
+  let written = null
+  const editor = {
+    async edit(_entry, change) {
+      written = change({ fps: externalFps }, {})
+      return written
+    },
+  }
+  const { ctx, refs, handlers } = createHostMock('dsh-aura-merge', editor, cleanups)
+  applyHostPlugin(ctx, rawConfig)
+
+  const queuedRes = await postAura(refs.route, { action: 'configure', brightness: 50 })
+  assert.equal((await queuedRes.json()).queued, true)
+
+  externalFps = 25
+  handlers.get('loader/volatile-update')()
+
+  const statusRes = await refs.route.fetch(new Request('http://127.0.0.1/api/dsh-aura?since=0'))
+  const status = await statusRes.json()
+  assert.equal(status.config.brightness, 50)
+  assert.equal(status.config.fps, 25)
+
+  await new Promise(resolve => setTimeout(resolve, 1700))
+  assert.equal(written?.brightness, 50)
+  assert.equal(written?.fps, 25)
+
+  for (const cleanup of cleanups) await cleanup()
+})
+
+test('Host persistence does not lose a newer immediate edit while a write is in flight', async () => {
+  const cleanups = []
+  const writes = []
+  let releaseFirst
+  const firstGate = new Promise((resolve) => { releaseFirst = resolve })
+  const editor = {
+    async edit(_entry, change) {
+      const next = change({}, {})
+      writes.push(next.brightness)
+      if (writes.length === 1) await firstGate
+      return next
+    },
+  }
+  const { ctx, refs } = createHostMock('dsh-aura-drain', editor, cleanups)
+  applyHostPlugin(ctx, HostConfigSchema({ brightness: 40, transportMode: 'webhid' }))
+
+  const first = refs.tool.execute({ action: 'configure', brightness: 50 })
+  await new Promise(resolve => setTimeout(resolve, 10))
+  const second = refs.tool.execute({ action: 'configure', brightness: 60 })
+  await new Promise(resolve => setTimeout(resolve, 10))
+  releaseFirst()
+  const [firstRes, secondRes] = await Promise.all([first, second])
+
+  assert.equal(firstRes.persisted, true)
+  assert.equal(secondRes.persisted, true)
+  assert.equal(writes[writes.length - 1], 60)
+
+  const statusRes = await refs.route.fetch(new Request('http://127.0.0.1/api/dsh-aura?since=0'))
+  const status = await statusRes.json()
+  assert.equal(status.config.brightness, 60)
+  assert.equal(status.persist.dirty, false)
+
+  for (const cleanup of cleanups) await cleanup()
 })
 
 let passed = 0

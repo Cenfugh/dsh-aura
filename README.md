@@ -180,7 +180,7 @@ controller.setProgram(program)
 
 | 命令 | 需要硬件 | 覆盖内容 |
 | :--- | :---: | :--- |
-| `npm test` | 否 | 28 个确定性测试套件：CRC / 0x0F / VIA 编解码、Mock HID 端口上的驱动生命周期、2×3 灯效矩阵、director 事件账本、controller 释放 / 重扫、插件路由 / 工具接线 |
+| `npm test` | 否 | 32 个确定性测试套件：CRC / 0x0F / VIA 编解码、Mock HID 端口上的驱动生命周期、2×3 灯效矩阵、director 事件账本、controller 释放 / 重扫、插件路由 / 工具接线、配置持久化（排队 / 失败 / 重载恢复 / 并发写） |
 | `npm run simulate` | 否 | 交互式预览控制台：选择灯珠类型并实时编辑颜色模式 / 动态 / 亮度 / 节奏，每一帧都由真实的 `renderProgram()` 渲染；另外还有完整的 `AuraController` + 驱动回放，运行在内存 Raw HID 端口上 |
 | `npm run doctor` | 是 | 枚举匹配的 Raw HID 接口 |
 | `npm run smoke` | 是 | 真机五阶段氛围灯序列和干净交还 |

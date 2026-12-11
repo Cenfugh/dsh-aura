@@ -63,8 +63,44 @@ const VALID_PREVIEW_KINDS = new Set([
   'error',
 ])
 
+const CONFIG_KEYS = [
+  'enabled',
+  'transportMode',
+  'driverId',
+  'zones',
+  'brightness',
+  'fps',
+  'idleHoldMs',
+  'colorMode',
+  'motion',
+  'singleColor',
+  'blinkScale',
+  'breathScale',
+  'flowScale',
+  'flashScale',
+]
+
+/** Discrete controls persist before the call returns; continuous sliders keep the debounce. */
+const IMMEDIATE_CONFIG_KEYS = new Set([
+  'enabled',
+  'transportMode',
+  'driverId',
+  'zones',
+  'colorMode',
+  'motion',
+])
+
+const PERSIST_RETRY_DELAYS_MS = [1000, 2000, 4000]
+
+/** Latest unsaved patch per entry, kept across dispose so a re-apply can finish it. */
+const pendingPersistByEntry = new Map()
+
 function unwrapVolatile(val) {
   return val && typeof val === 'object' && typeof val.get === 'function' ? val.get() : val
+}
+
+function valuesEqual(a, b) {
+  return a === b || JSON.stringify(a) === JSON.stringify(b)
 }
 
 function clampScale(value) {
@@ -211,6 +247,7 @@ export function apply(ctx, rawConfig) {
       activeTransport,
       nodeHidReady,
       host: hostSnap,
+      persist: persistStatus(),
       drivers: registry.list().map(d => ({
         id: d.id,
         displayName: d.displayName,
@@ -225,10 +262,37 @@ export function apply(ctx, rawConfig) {
     }
   }
 
-  let dirtyForDisk = false
+  const dirtyKeys = new Set()
   let dirtySinceMs = 0
   let persistTimer = null
   let persisting = false
+  let persistError = null
+  let lastPersistedAt = 0
+  let persistRetry = 0
+  let persistTask = null
+
+  // Finish a write that was queued before the previous instance was disposed
+  // (disable/enable, profile reload, plugin update) so its setting is not lost.
+  const entryId = ctx.fiber?.entry?.options?.id ?? ctx.fiber?.entry?.id
+  const recoveredPatch = entryId ? pendingPersistByEntry.get(entryId) : undefined
+  if (recoveredPatch) {
+    config = normalizeAuraConfig({ ...config, ...recoveredPatch })
+    for (const key of Object.keys(recoveredPatch)) {
+      if (key in config) dirtyKeys.add(key)
+    }
+  }
+  if (dirtyKeys.size > 0) {
+    dirtySinceMs = Date.now()
+    // configEditor rejects writes while the fiber is still loading (state 1),
+    // so wait one macrotask for activation to finish before retrying the write.
+    persistTimer = setTimeout(() => {
+      persistTimer = null
+      void flushPersistToDisk({ drain: true })
+    }, 0)
+    if (typeof persistTimer === 'object' && typeof persistTimer.unref === 'function') {
+      persistTimer.unref()
+    }
+  }
 
   function clearPersistTimer() {
     if (persistTimer) {
@@ -237,40 +301,114 @@ export function apply(ctx, rawConfig) {
     }
   }
 
-  async function flushPersistToDisk() {
-    if (!dirtyForDisk || persisting) return
+  function persistStatus() {
+    return {
+      dirty: dirtyKeys.size > 0,
+      saving: persisting,
+      error: persistError,
+      lastSavedAt: lastPersistedAt || null,
+      canPersist: Boolean(ctx.fiber?.entry && ctx.get('configEditor')),
+    }
+  }
+
+  function rememberPending(id) {
+    if (!id) return
+    if (dirtyKeys.size === 0) {
+      pendingPersistByEntry.delete(id)
+      return
+    }
+    const pending = {}
+    for (const key of dirtyKeys) pending[key] = config[key]
+    pendingPersistByEntry.set(id, pending)
+  }
+
+  async function performPersist() {
+    if (dirtyKeys.size === 0) return true
     const entry = ctx.fiber?.entry
     const editor = ctx.get('configEditor')
     if (!entry || !editor) {
-      dirtyForDisk = false
-      return
+      persistError = 'Configuration cannot be saved in this profile'
+      return false
     }
-    const snapshotToWrite = { ...config }
-    dirtyForDisk = false
+    const patch = {}
+    for (const key of dirtyKeys) patch[key] = config[key]
+    const id = entry?.options?.id ?? entry?.id
+    let retryDelay = null
+    let failed = false
+    clearPersistTimer()
     persisting = true
     try {
       await editor.edit(entry, current => {
-        const next = { ...current, ...snapshotToWrite }
+        const next = { ...current, ...patch }
         delete next.idleBehavior
         return next
       })
-    } catch {
-      // Retain live in-memory config if profile file is temporarily locked or overridden
+      for (const key of Object.keys(patch)) {
+        // Keep a key dirty when a newer local edit landed while this write was
+        // in flight; the caller's value must not be reported as persisted.
+        if (valuesEqual(config[key], patch[key])) dirtyKeys.delete(key)
+      }
+      if (dirtyKeys.size === 0) dirtySinceMs = 0
+      rememberPending(id)
+      persistError = null
+      persistRetry = 0
+      lastPersistedAt = Date.now()
+      bumpRevision()
+      return true
+    } catch (error) {
+      failed = true
+      persistError = error instanceof Error ? error.message : String(error)
+      rememberPending(id)
+      bumpRevision()
+      if (persistRetry < PERSIST_RETRY_DELAYS_MS.length) {
+        retryDelay = PERSIST_RETRY_DELAYS_MS[persistRetry++]
+      }
+      return false
     } finally {
       persisting = false
-      if (dirtyForDisk) {
+      if (retryDelay !== null) {
+        schedulePersist(retryDelay)
+      } else if (!failed && dirtyKeys.size > 0) {
+        // A newer patch arrived while this write was in flight.
         schedulePersist(PERSIST_DEBOUNCE_MS)
       }
     }
   }
 
+  async function flushPersistToDisk({ drain = false, attempts = 0 } = {}) {
+    if (persistTask) {
+      const result = await persistTask
+      if (!drain || !result || dirtyKeys.size === 0 || attempts >= 4) {
+        return result && dirtyKeys.size === 0
+      }
+      return flushPersistToDisk({ drain: true, attempts: attempts + 1 })
+    }
+    if (dirtyKeys.size === 0) return true
+    persistTask = performPersist()
+      .catch((error) => {
+        persistError = error instanceof Error ? error.message : String(error)
+        bumpRevision()
+        return false
+      })
+      .finally(() => {
+        persistTask = null
+      })
+    const result = await persistTask
+    if (!drain || !result || dirtyKeys.size === 0 || attempts >= 4) {
+      return result && dirtyKeys.size === 0
+    }
+    return flushPersistToDisk({ drain: true, attempts: attempts + 1 })
+  }
+
   function schedulePersist(delayMs = PERSIST_DEBOUNCE_MS) {
     clearPersistTimer()
-    if (!dirtyForDisk) return
+    if (dirtyKeys.size === 0) return
     persistTimer = setTimeout(() => {
       persistTimer = null
-      if (!dirtyForDisk) return
-      const deferrable = hostController.shouldOwnHardware() && (Date.now() - dirtySinceMs < PERSIST_MAX_DEFER_MS)
+      if (dirtyKeys.size === 0) return
+      const deferrable = hostController.shouldOwnHardware() &&
+        dirtySinceMs > 0 &&
+        (Date.now() - dirtySinceMs < PERSIST_MAX_DEFER_MS)
       if (deferrable) {
         schedulePersist(1200)
         return
@@ -282,21 +420,55 @@ export function apply(ctx, rawConfig) {
     }
   }
 
-  async function saveConfigPatch(patch) {
+  async function saveConfigPatch(patch, { immediate = false } = {}) {
+    const previous = config
     const merged = normalizeAuraConfig({ ...config, ...patch })
-    const canPersist = Boolean(ctx.fiber?.entry && ctx.get('configEditor'))
+    const entry = ctx.fiber?.entry
+    const editor = ctx.get('configEditor')
+    const canPersist = Boolean(entry && editor)
+    const changedKeys = Object.keys(patch).filter(
+      key => key in merged && !valuesEqual(merged[key], previous[key]),
+    )
     config = merged
-    await syncControllerConfig()
-    bumpRevision()
-    if (canPersist) {
-      if (!dirtyForDisk) dirtySinceMs = Date.now()
-      dirtyForDisk = true
+    if (canPersist && changedKeys.length > 0) {
+      const wasDirty = dirtyKeys.size > 0
+      for (const key of changedKeys) dirtyKeys.add(key)
+      if (!wasDirty) dirtySinceMs = Date.now()
+      persistRetry = 0
+      rememberPending(entry?.options?.id ?? entry?.id)
+    }
+    const noChange = changedKeys.length === 0
+    const writeNow = !noChange && canPersist &&
+      (immediate || changedKeys.some(key => IMMEDIATE_CONFIG_KEYS.has(key)))
+    if (writeNow) {
+      // Persist before the (possibly slow) HID configure/scan so a setting is
+      // durable even when the device is asleep or the caller disappears.
+      const persisted = await flushPersistToDisk({ drain: true })
+      await syncControllerConfig()
+      bumpRevision()
+      return { persisted, queued: false, changed: true, status: buildStatusSnapshot() }
+    }
+    if (!noChange && canPersist) {
       schedulePersist(PERSIST_DEBOUNCE_MS)
     }
-    return { persisted: canPersist, status: buildStatusSnapshot() }
+    await syncControllerConfig()
+    bumpRevision()
+    if (noChange) {
+      return {
+        persisted: canPersist && dirtyKeys.size === 0 && persistError === null,
+        queued: dirtyKeys.size > 0,
+        changed: false,
+        status: buildStatusSnapshot(),
+      }
+    }
+    if (!canPersist) {
+      persistError = 'Configuration cannot be saved in this profile'
+      return { persisted: false, queued: false, changed: true, status: buildStatusSnapshot() }
+    }
+    return { persisted: false, queued: true, changed: true, status: buildStatusSnapshot() }
   }
 
-  async function runControlAction(args) {
+  async function runControlAction(args, { immediatePersist = false } = {}) {
     const action = args.action || 'status'
     if (action === 'status') {
       return { ok: true, ...buildStatusSnapshot() }
@@ -309,7 +481,7 @@ export function apply(ctx, rawConfig) {
       const kind = VALID_PREVIEW_KINDS.has(args.effect) ? args.effect : 'completed'
       const durationMs = typeof args.durationMs === 'number' ? args.durationMs : 3500
       hostController.preview(kind, durationMs)
-      if (dirtyForDisk) {
+      if (dirtyKeys.size > 0) {
         schedulePersist(Math.max(PERSIST_DEBOUNCE_MS, durationMs + 700))
       }
       if (config.enabled && config.transportMode !== 'webhid') {
@@ -339,8 +511,14 @@ export function apply(ctx, rawConfig) {
       if (typeof args.breathScale === 'number') patch.breathScale = args.breathScale
       if (typeof args.flowScale === 'number') patch.flowScale = args.flowScale
       if (typeof args.flashScale === 'number') patch.flashScale = args.flashScale
-      const res = await saveConfigPatch(patch)
-      return { ok: true, persisted: res.persisted, ...res.status }
+      const res = await saveConfigPatch(patch, { immediate: immediatePersist })
+      return {
+        ok: true,
+        persisted: res.persisted,
+        queued: res.queued,
+        changed: res.changed,
+        ...res.status,
+      }
     }
     throw new Error(`Unsupported aura action: ${String(action)}`)
   }
@@ -349,14 +527,33 @@ export function apply(ctx, rawConfig) {
   ctx.effect(() => {
     const detachAggregator = director.attach(ctx)
     const offVolatile = ctx.on('loader/volatile-update', () => {
-      if (dirtyForDisk || persisting) return
       const next = normalizeAuraConfig(rawConfig)
-      if (JSON.stringify(next) !== JSON.stringify(config)) {
-        config = next
+      if (dirtyKeys.size === 0) {
+        if (!valuesEqual(next, config)) {
+          config = next
+          void syncControllerConfig().then(bumpRevision)
+        }
+        return
+      }
+      // A write is queued or in flight. Adopt external edits for every key this
+      // instance is not about to overwrite, so a second writer does not lose its
+      // changes just because the plugin is inside its persistence window.
+      let changed = false
+      for (const key of CONFIG_KEYS) {
+        if (dirtyKeys.has(key)) continue
+        if (!valuesEqual(next[key], config[key])) {
+          config[key] = next[key]
+          changed = true
+        }
+      }
+      if (changed) {
         void syncControllerConfig().then(bumpRevision)
       }
     })
     return async () => {
+      // A dispose-time flush cannot be relied on: configEditor rejects writes
+      // once the fiber leaves the active state. pendingPersistByEntry lets the
+      // next apply() finish the latest patch instead.
       clearPersistTimer()
       offVolatile()
       unsubProgram()
@@ -400,7 +597,10 @@ export function apply(ctx, rawConfig) {
           return jsonResponse({ ok: false, error: 'Invalid JSON request body' }, 400)
         }
         try {
-          const result = await runControlAction(body && typeof body === 'object' ? body : {})
+          const payload = body && typeof body === 'object' ? body : {}
+          const result = await runControlAction(payload, {
+            immediatePersist: payload.immediate === true,
+          })
           return jsonResponse(result)
         } catch (err) {
           return jsonResponse({
@@ -506,6 +706,7 @@ export function apply(ctx, rawConfig) {
             ok: { type: 'boolean' },
             activeTransport: { type: 'string' },
             persisted: { type: 'boolean' },
+            queued: { type: 'boolean' },
           },
           required: ['ok', 'activeTransport'],
         },
@@ -516,6 +717,16 @@ export function apply(ctx, rawConfig) {
             ? devices.map(d => `${d.displayName} (${d.lampCount} LEDs, ${d.colorMode || 'auto'}/${d.motion || 'auto'})`).join(', ')
             : 'none on host'
           const flash = v.lighting?.flash?.kind || 'none'
+          const persist = v.persist
+          const persistText = persist?.error
+            ? `persist=error(${String(persist.error).replace(/\s+/g, ' ')})`
+            : persist?.saving
+              ? 'persist=saving'
+              : persist?.dirty
+                ? 'persist=queued'
+                : persist?.lastSavedAt
+                  ? 'persist=saved'
+                  : 'persist=idle'
           const first = devices[0]
           const diag = first
             ? ` | dev0 frames=${first.frames ?? 0} range=${first.peakRange ? `[${first.peakRange.join('..')}]/${Math.round((first.peakWindowMs || 0) / 1000)}s` : '?'} breath=${first.breath ? `${first.breath.hz}Hz/${first.breath.amplitude}` : 'n/a'} age=${first.lastWriteAgeMs ?? '?'}ms interval=${v.host?.renderIntervalMs ?? '?'}ms`
@@ -523,7 +734,7 @@ export function apply(ctx, rawConfig) {
           const errText = v.host?.lastError ? ` | err=${v.host.lastError}` : ''
           return [{
             type: 'text',
-            text: `Aura [${v.activeTransport}] renderer=${v.renderer || 'unknown'} base=${v.lighting?.base ?? 'off'} flash=${flash} brightness=${v.config?.brightness ?? 0}% fps=${v.config?.fps ?? 45} mode=${v.config?.colorMode || 'auto'}/${v.config?.motion || 'auto'} zones=${(v.config?.zones || []).join('+')} | host devices: ${devSummary}${diag}${errText}`,
+            text: `Aura [${v.activeTransport}] renderer=${v.renderer || 'unknown'} base=${v.lighting?.base ?? 'off'} flash=${flash} brightness=${v.config?.brightness ?? 0}% fps=${v.config?.fps ?? 45} mode=${v.config?.colorMode || 'auto'}/${v.config?.motion || 'auto'} zones=${(v.config?.zones || []).join('+')} ${persistText} | host devices: ${devSummary}${diag}${errText}`,
           }]
         },
       },
@@ -532,7 +743,7 @@ export function apply(ctx, rawConfig) {
       },
       async execute(args) {
         const input = args && typeof args === 'object' ? /** @type {any} */ (args) : { action: 'status' }
-        return runControlAction(input)
+        return runControlAction(input, { immediatePersist: true })
       },
     }), 'dsh-aura: aura_control tool')
   })

@@ -2,6 +2,14 @@
 
 All notable changes to this project are documented in this file. The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project follows [Semantic Versioning](https://semver.org/). While pre-1.0, minor versions may include breaking changes.
 
+## [Unreleased]
+
+### Fixed
+
+- Report configuration persistence truthfully: return `queued` until `configEditor.edit` resolves, surface editor rejections and a `persist` status block, retry transient write failures, and keep pending writes across disable/reload.
+- Write only the fields changed during the current debounce window so an external edit made by another writer is not overwritten by the plugin's stale full snapshot.
+- Persist discrete controls (`enabled`, `transportMode`, `driverId`, `zones`, `colorMode`, `motion`) and `aura_control configure` before the call returns; continuous sliders keep the debounce.
+
 ## [0.2.6] - 2026-12-07
 
 ### Fixed

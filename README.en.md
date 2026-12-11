@@ -180,7 +180,7 @@ From cheapest to most physical:
 
 | Command | Needs hardware | Covers |
 | :--- | :---: | :--- |
-| `npm test` | no | 28 deterministic suites: CRC / 0x0F / VIA codecs, driver lifecycles over a mock HID port, the 2×3 lighting matrix, director event ledger, controller release/rescan, plugin route/tool wiring |
+| `npm test` | no | 32 deterministic suites: CRC / 0x0F / VIA codecs, driver lifecycles over a mock HID port, the 2×3 lighting matrix, director event ledger, controller release/rescan, plugin route/tool wiring, and configuration persistence (queued / rejected / recovered on reload / concurrent writes) |
 | `npm run simulate` | no | Interactive preview console: pick a lamp type and edit colour mode / motion / brightness / rhythm live, with every frame rendered by the real `renderProgram()`; plus a full `AuraController` + driver replay over an in-memory Raw HID port |
 | `npm run doctor` | yes | Enumerate matching Raw HID interfaces |
 | `npm run smoke` | yes | Live 5-stage ambient-light sequence and clean hand-off |

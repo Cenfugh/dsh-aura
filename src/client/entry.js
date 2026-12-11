@@ -829,12 +829,12 @@ function createAuraSettingsPage(store, t) {
         cfg.transportMode === 'host' && hostSnapshot && !hostSnapshot.nodeHidReady
           ? h('div', { className: 'dsh-aura-device-list' }, t('noNodeHidHint'))
           : null,
-        (uiError || networkError || hostSnapshot?.host?.lastError || webSnapshot?.lastError)
+        (uiError || networkError || hostSnapshot?.persist?.error || hostSnapshot?.host?.lastError || webSnapshot?.lastError)
           ? h('div', {
               className: 'dsh-aura-error',
-              title: hostSnapshot?.host?.lastErrorDetail || '',
+              title: hostSnapshot?.persist?.error || hostSnapshot?.host?.lastErrorDetail || '',
             },
-              uiError || networkError || hostSnapshot?.host?.lastError || webSnapshot?.lastError,
+              uiError || networkError || hostSnapshot?.persist?.error || hostSnapshot?.host?.lastError || webSnapshot?.lastError,
             )
           : null,
       ),
