@@ -864,6 +864,87 @@ test('controller clears the flash option once the alert ends so the base can bre
   }
 })
 
+test('controller forwards an active ending to the driver and retires it', async () => {
+  const seen = []
+  const driver = {
+    id: 'ending-probe',
+    displayName: 'Ending probe',
+    verified: false,
+    filters: [],
+    capabilities: {
+      zones: ['ambient'],
+      defaultZones: ['ambient'],
+      color: true,
+      layout: 'area',
+      motions: ['steady', 'breath'],
+      flowStyles: [],
+      maxFps: 60,
+      keepAliveMs: null,
+    },
+    presentation: {
+      defaultColorMode: 'state',
+      defaultMotion: 'breath',
+      endingStyles: { green: { durationMs: 400 } },
+    },
+    match: () => true,
+    getLamps: () => [{ id: 0, zone: 'ambient', u: 0.5, v: 0.5 }],
+    async acquire() { return {} },
+    async render(_session, _buffer, options = {}) {
+      seen.push({
+        at: Date.now(),
+        ending: options.ending ?? null,
+        endingId: options.endingId ?? null,
+      })
+    },
+    async release() {},
+  }
+  const desc = {
+    vendorId: 0x1234,
+    productId: 0x9abc,
+    productName: 'Ending probe',
+    usagePage: 0xff00,
+    usage: 0x01,
+    interfaceNumber: 0,
+  }
+  const controller = new AuraController({
+    registry: new DriverRegistry([driver]),
+    discoverPorts: async () => [{
+      key: 'mock:ending',
+      descriptor: desc,
+      open: async () => ({ info: desc, async close() {} }),
+    }],
+    scheduleInterval(fn, ms) {
+      const id = setInterval(fn, ms)
+      id.unref?.()
+      return () => clearInterval(id)
+    },
+  })
+
+  try {
+    await controller.configure({ enabled: true, zones: ['ambient'], colorMode: 'state', motion: 'breath' })
+    const program = createProgram(Date.now())
+    program.ending = { id: 5, kind: 'green', startedAtMs: Date.now() }
+    controller.setProgram(program)
+    await new Promise(resolve => setTimeout(resolve, 150))
+
+    const live = seen.filter(entry => entry.ending === 'green')
+    assert.ok(live.length > 0, 'the active ending reaches the driver')
+    assert.ok(live.every(entry => entry.endingId === 5))
+
+    // Past the 400 ms ending the driver must see ending=null so a firmware
+    // effect can hand the board back instead of holding the cue colour.  The
+    // black idle frame is the next changed render, so it is the transition that
+    // proves the cue stopped travelling with the program.
+    await new Promise(resolve => setTimeout(resolve, 500))
+    assert.ok(
+      seen.some(entry => entry.at > live[0].at + 300 && entry.ending === null && entry.endingId === null),
+      'the retired ending reaches the driver as null',
+    )
+  } finally {
+    await controller.dispose()
+  }
+})
+
 test('controller releases a stale sink when the HID path changes after sleep', async () => {
   const desc = {
     vendorId: 0x3854,
@@ -1825,15 +1906,26 @@ test('Logitech PRO X TKL RAPID returns to firmware mode and restores the G HUB c
     scales: { breathScale: 1 },
     preview: true,
     flash: 'complete',
+    flashId: 3,
   })
   assert.equal(port.effectWrites.length, completedBefore + 1)
-  const completed = port.effectWrites.filter(e => e[1] === 2).pop()
-  assert.deepEqual(completed.slice(0, 5), [0, 2, 0, 255, 0])
+  // A cue is a short full-field colour: it is painted as one static firmware
+  // effect immediately instead of waiting for the breathing trough.
+  const completed = port.effectWrites.at(-1)
+  assert.deepEqual(completed.slice(0, 5), [0, 1, 0, 255, 0])
 
+  // Re-establish a breathing effect after the static cue, then verify a preview
+  // colour change still waits for the trough.
+  await driver.render(session, new Uint8Array([0, 0, 255]), {
+    motion: 'breath',
+    brightness: 100,
+    scales: { breathScale: 1 },
+    preview: true,
+  })
   session.breathingSetAt = Date.now() - 100
   session.breathingPeriod = 1000
   const beforeTrough = port.effectWrites.length
-  await driver.render(session, new Uint8Array([0, 0, 255]), {
+  await driver.render(session, new Uint8Array([0, 255, 255]), {
     motion: 'breath',
     brightness: 100,
     scales: { breathScale: 1 },
@@ -1841,7 +1933,7 @@ test('Logitech PRO X TKL RAPID returns to firmware mode and restores the G HUB c
   })
   assert.equal(port.effectWrites.length, beforeTrough)
   session.breathingSetAt = Date.now() - 950
-  await driver.render(session, new Uint8Array([0, 0, 255]), {
+  await driver.render(session, new Uint8Array([0, 255, 255]), {
     motion: 'breath',
     brightness: 100,
     scales: { breathScale: 1 },
@@ -1908,6 +2000,78 @@ test('Logitech driver flushes a pending preview colour before release', async ()
   const tail = port.effectWrites.slice(-2)
   assert.deepEqual(tail[0].slice(0, 5), [0, 2, 0, 0, 255])
   assert.deepEqual(tail[1].slice(0, 3), [0, 1, 0])
+})
+
+test('Logitech driver paints the turn-end cue immediately, even far from a breathing trough', async () => {
+  const descriptor = {
+    vendorId: 0x046d,
+    productId: 0xc35b,
+    productName: 'PRO X RAPID',
+    usagePage: 0xff00,
+    usage: 0x01,
+    interfaceNumber: 2,
+  }
+  const driver = createDefaultDriverRegistry().resolveDriver(descriptor)
+  assert.ok(driver)
+  const port = new MockHidppPort()
+  const session = await driver.acquire(port, new Set(['ambient']))
+  assert.ok(session)
+
+  const lampCount = driver.getLamps(new Set(['ambient'])).length
+  const solid = (r, g, b) => {
+    const buffer = new Uint8Array(lampCount * 3)
+    for (let i = 0; i < lampCount; i++) buffer.set([r, g, b], i * 3)
+    return buffer
+  }
+  const opts = { motion: 'breath', brightness: 100, scales: { breathScale: 1 } }
+
+  await driver.render(session, solid(47, 123, 255), opts)
+  const baseWrites = port.effectWrites.length
+  // Park the breathing phase so the next trough is ~2.5 s away: far beyond a
+  // 520 ms completion flash and a 1400 ms ending.  The old code held the cue
+  // until that trough and dropped it when the ending expired first, so the
+  // keyboard kept breathing the previous blue and the turn end was invisible.
+  session.breathingSetAt = Date.now() - 500
+  session.breathingPeriod = 3000
+
+  await driver.render(session, solid(44, 242, 140), { ...opts, ending: 'green', endingId: 7 })
+  assert.equal(port.effectWrites.length, baseWrites + 1, 'the ending is painted without waiting for a trough')
+  const green = port.effectWrites.at(-1)
+  assert.equal(green[1], 1, 'the ending is a static firmware effect')
+  assert.ok(green[3] > 200 && green[2] < 80, `expected green, got ${green.slice(2, 5)}`)
+
+  // The same cue must not be rewritten frame after frame.
+  await driver.render(session, solid(44, 242, 140), { ...opts, ending: 'green', endingId: 7 })
+  assert.equal(port.effectWrites.length, baseWrites + 1)
+
+  // A completion flash is just as short and gets the same immediate treatment.
+  await driver.render(session, solid(44, 242, 140), { ...opts, flash: 'complete', flashId: 42 })
+  assert.equal(port.effectWrites.length, baseWrites + 2)
+  assert.equal(port.effectWrites.at(-1)[1], 1)
+
+  // With the cue over (ending expired, base back to blue) the board must not
+  // wait for another trough before showing the base colour again.
+  session.breathingSetAt = Date.now()
+  session.breathingPeriod = 3000
+  await driver.render(session, solid(47, 123, 255), opts)
+  const restored = port.effectWrites.at(-1)
+  assert.equal(restored[1], 2, 'the base breathing effect is restored immediately')
+  assert.ok(restored[4] > 100 && restored[2] < 80, `expected blue, got ${restored.slice(2, 5)}`)
+
+  // Land the idle black commit the renderer sends during the idle hold, then
+  // start a new turn: waking from black must not wait for the black commit's
+  // breathing trough (up to 3 s), or the first prompt would light up late.
+  await driver.render(session, solid(0, 0, 0), opts)
+  session.pendingSince = Date.now() - 1000
+  session.breathingSetAt = Date.now() - 2960
+  session.breathingPeriod = 3000
+  await driver.render(session, solid(0, 0, 0), opts)
+  const blackWrites = port.effectWrites.length
+  assert.deepEqual(port.effectWrites.at(-1).slice(0, 5), [0, 2, 0, 0, 0])
+  session.breathingSetAt = Date.now()
+  session.breathingPeriod = 3000
+  await driver.render(session, solid(47, 123, 255), opts)
+  assert.equal(port.effectWrites.length, blackWrites + 1, 'waking from black paints the base immediately')
 })
 
 test('Logitech driver returns to onboard firmware mode when no vendor claim exists', async () => {

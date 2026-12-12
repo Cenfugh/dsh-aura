@@ -7,6 +7,7 @@ import {
   BASE_CROSSFADE_MS,
   TONE_TO_STATE,
   createProgram,
+  endingDurationMs,
   flashDurationMs,
   programFromSnapshot,
   snapshotFromProgram,
@@ -779,11 +780,20 @@ export class AuraController {
     const flashActive = Boolean(
       flashKind && nowMs - program.flash.startedAtMs < flashDurationMs(flashKind, options),
     )
+    const endingKind = program?.ending?.kind ?? null
+    // Same reasoning as `flash`: pass the ending only while it is still playing,
+    // so a firmware-effect driver can hand the board back to the base state when
+    // the ending is over instead of holding the last painted colour forever.
+    const endingActive = Boolean(
+      endingKind && nowMs - program.ending.startedAtMs < endingDurationMs(endingKind, options),
+    )
     const renderOptions = {
       ...options,
       preview: this._previewActive(nowMs) || Boolean(program?.preview),
       flash: flashActive ? flashKind : null,
       flashId: flashActive ? program.flash.id : null,
+      ending: endingActive ? endingKind : null,
+      endingId: endingActive ? program.ending.id : null,
       flowPhase,
       takeoverGain,
       // While the cold takeover ramp is still running, do not additionally fade

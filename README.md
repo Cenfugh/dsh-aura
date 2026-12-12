@@ -224,7 +224,7 @@ controller.setProgram(program)
 
 | 命令 | 需要硬件 | 覆盖内容 |
 | :--- | :---: | :--- |
-| `npm test` | 否 | 48 个确定性测试套件：CRC / 0x0F / VIA / HID++ 编解码、Mock HID 端口上的驱动生命周期、preview/trough/release flush、板载 profile 检测 / fn9 恢复、目录 CRC 校验与动态长度、profile id/location 匹配、Windows HID++ short/long 集合合并与路由、无 serial 的同型号键盘分组、WebHID 单设备双集合、短闪存告警（error/attention）即时静态色、告警结束后回到呼吸、预览预热、2×3 灯效矩阵、director 事件账本、controller 释放 / 重扫 / host 模式跳过与提示、插件路由 / 工具接线、配置持久化（排队 / 失败 / 重载恢复 / 并发写） |
+| `npm test` | 否 | 57 个确定性测试套件：CRC / 0x0F / VIA / HID++ 编解码、Mock HID 端口上的驱动生命周期、preview/trough/release flush、板载 profile 检测 / fn9 恢复、目录 CRC 校验与动态长度、profile id/location 匹配、Windows HID++ short/long 集合合并与路由、无 serial 的同型号键盘分组、WebHID 单设备双集合、短闪存告警（error/attention）即时静态色、告警结束后回到呼吸、预览预热、2×3 灯效矩阵、director 事件账本、controller 释放 / 重扫 / host 模式跳过与提示、插件路由 / 工具接线、配置持久化（排队 / 失败 / 重载恢复 / 并发写） |
 | `npm run simulate` | 否 | 交互式预览控制台：选择灯珠类型并实时编辑颜色模式 / 动态 / 亮度 / 节奏，每一帧都由真实的 `renderProgram()` 渲染；另外还有完整的 `AuraController` + 驱动回放，运行在内存 Raw HID 端口上 |
 | `npm run doctor` | 是 | 枚举匹配的 Raw HID 接口 |
 | `npm run smoke` | 是 | 真机五阶段氛围灯序列和干净交还 |
