@@ -45,6 +45,10 @@ async function run() {
       + `          VID=${hex4(d.vendorId)} PID=${hex4(d.productId)} "${d.productName}" `
       + `usagePage=${hex4(d.usagePage)} usage=${hex4(d.usage)} iface=${d.interfaceNumber}`,
     )
+    if (Array.isArray(port.collections) && port.collections.length > 1) {
+      const usages = port.collections.map(collection => hex4(collection.usage)).join(' + ')
+      console.log(`          collections=${usages} (Windows HID++ short/long split, one port)`)
+    }
   }
 
   if (matched.length === 0) {

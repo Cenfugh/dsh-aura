@@ -1,7 +1,18 @@
 /**
  * Browser WebHID RawHidPort implementation + Web Worker anti-throttling timer.
  * Enables seamless local keyboard lighting even when DSH Host runs on a remote SSH Linux server.
+ *
+ * The long-report collection of a Logitech HID++ interface shows up as its own
+ * WebHID device on Windows, so a port can own more than one HIDDevice.  Writes
+ * are routed to the device that declares the matching collection and replies
+ * from every device are merged.
  */
+import {
+  HIDPP_USAGE_LONG,
+  HIDPP_USAGE_PAGE,
+  HIDPP_USAGE_SHORT,
+  hidppUsageForReport,
+} from '../core/hidpp-transport.js'
 
 export function getWebHidSupport() {
   const isBrowser = typeof window !== 'undefined' && typeof navigator !== 'undefined'
@@ -72,11 +83,12 @@ export function createWorkerInterval(callback, intervalMs) {
 
 export class WebHidPort {
   /**
-   * @param {HIDDevice} device
+   * @param {HIDDevice | HIDDevice[]} devices one device, or every collection
+   *   device of the same physical interface
    * @param {{ vendorId: number, productId: number, productName: string, usagePage: number, usage: number, interfaceNumber: number }} info
    */
-  constructor(device, info) {
-    this.device = device
+  constructor(devices, info) {
+    this.devices = Array.isArray(devices) ? devices : [devices]
     this.info = info
     this.closed = false
     /** @type {Uint8Array[]} */
@@ -94,21 +106,44 @@ export class WebHidPort {
       for (const wake of this.waiters) wake()
       this.waiters.clear()
     }
-    this.device.addEventListener('inputreport', this._onInput)
+    for (const device of this.devices) {
+      device.addEventListener('inputreport', this._onInput)
+    }
+  }
+
+  /** Pick the device that declares the collection for this report id. */
+  _deviceFor(reportId) {
+    if (this.devices.length === 1) return this.devices[0]
+    const usage = hidppUsageForReport(reportId)
+    return this.devices.find(device =>
+      Array.isArray(device.collections) && device.collections.some(collection =>
+        collection.usagePage === HIDPP_USAGE_PAGE && collection.usage === usage,
+      ),
+    ) ?? this.devices[0]
+  }
+
+  _assertOpen() {
+    if (this.closed || !this.devices.some(device => device.opened)) {
+      throw new Error('WebHID device is not open')
+    }
   }
 
   async writeOutput(reportId, payload) {
-    if (this.closed || !this.device.opened) throw new Error('WebHID device is not open')
-    await this.device.sendReport(reportId & 0xff, payload)
+    this._assertOpen()
+    const device = this._deviceFor(reportId)
+    if (!device.opened) throw new Error('WebHID device is not open')
+    await device.sendReport(reportId & 0xff, payload)
   }
 
   async sendFeature(reportId, payload) {
-    if (this.closed || !this.device.opened) throw new Error('WebHID device is not open')
-    await this.device.sendFeatureReport(reportId & 0xff, payload)
+    this._assertOpen()
+    const device = this._deviceFor(reportId)
+    if (!device.opened) throw new Error('WebHID device is not open')
+    await device.sendFeatureReport(reportId & 0xff, payload)
   }
 
   async readInput(timeoutMs) {
-    if (this.closed || !this.device.opened) return null
+    if (this.closed || !this.devices.some(device => device.opened)) return null
     if (this.inbox.length > 0) {
       return this.inbox.shift() ?? null
     }
@@ -128,15 +163,15 @@ export class WebHidPort {
   async close() {
     if (this.closed) return
     this.closed = true
-    this.device.removeEventListener('inputreport', this._onInput)
+    for (const device of this.devices) {
+      device.removeEventListener('inputreport', this._onInput)
+    }
     for (const wake of this.waiters) wake()
     this.waiters.clear()
     this.inbox.length = 0
-    if (this.device.opened) {
-      try {
-        await this.device.close()
-      } catch { /* ignore already-disconnected handle */ }
-    }
+    await Promise.allSettled(this.devices.map(async (device) => {
+      if (device.opened) await device.close()
+    }))
   }
 }
 
@@ -164,28 +199,66 @@ function descriptorsFromWebHidDevice(device) {
 
 /**
  * Discover previously authorized WebHID devices matching registered drivers.
+ *
+ * Windows exposes each HID++ top-level collection as a separate HIDDevice, so a
+ * matched short-report device pulls in its long-report sibling.  Browsers that
+ * report both collections on one device keep working unchanged.
+ *
  * @param {import('../core/drivers/registry.js').DriverRegistry} registry
  */
 export async function discoverWebHidPorts(registry) {
   const support = getWebHidSupport()
   if (!support.supported) return []
 
-  const devices = await navigator.hid.getDevices()
+  const granted = await navigator.hid.getDevices()
+  const entries = granted.map(device => ({
+    device,
+    descriptors: descriptorsFromWebHidDevice(device),
+  }))
+  const claimed = new Set()
   const out = []
   let idx = 0
-  for (const device of devices) {
-    const descs = descriptorsFromWebHidDevice(device)
-    const matchedDesc = descs.find(d => Boolean(registry.resolveDriver(d)))
+  for (const entry of entries) {
+    if (claimed.has(entry)) continue
+    const matchedDesc = entry.descriptors.find(d => Boolean(registry.resolveDriver(d)))
     if (!matchedDesc) continue
+    claimed.add(entry)
+    const members = [entry]
+    if (matchedDesc.usagePage === HIDPP_USAGE_PAGE && matchedDesc.usage === HIDPP_USAGE_SHORT) {
+      for (const other of entries) {
+        if (claimed.has(other)) continue
+        if (other.device.vendorId !== entry.device.vendorId
+          || other.device.productId !== entry.device.productId) continue
+        // WebHID exposes no path or serial to the page, so siblings can only be
+        // matched by VID/PID: with two granted keyboards of the same model the
+        // pairing could cross devices.  One keyboard per model is supported.
+        const sibling = other.descriptors.some(d =>
+          d.usagePage === HIDPP_USAGE_PAGE && d.usage === HIDPP_USAGE_LONG,
+        )
+        if (!sibling) continue
+        claimed.add(other)
+        members.push(other)
+      }
+    }
+    const devices = members.map(member => member.device)
     const key = `webhid:${matchedDesc.vendorId}:${matchedDesc.productId}:${matchedDesc.usagePage}:${matchedDesc.usage}:${idx++}`
     out.push({
       key,
       descriptor: matchedDesc,
       async open() {
-        if (!device.opened) {
-          await device.open()
+        const opened = []
+        try {
+          for (const device of devices) {
+            if (!device.opened) {
+              await device.open()
+              opened.push(device)
+            }
+          }
+          return new WebHidPort(devices, matchedDesc)
+        } catch (error) {
+          await Promise.allSettled(opened.map(device => device.close()))
+          throw error
         }
-        return new WebHidPort(device, matchedDesc)
       },
     })
   }

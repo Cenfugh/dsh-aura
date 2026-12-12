@@ -17,14 +17,36 @@
  * keeps working without a replug.
  *
  * Pure ECMAScript + Uint8Array, so the same code runs over node-hid and WebHID.
+ *
+ * Transport note: the vendor interface exposes HID++ over two top-level
+ * collections — usage 0x01 for short (0x10) reports and usage 0x02 for long
+ * (0x11) reports.  Linux hidraw and macOS IOHIDDevice hand both report ids to a
+ * single handle, but Windows enumerates each collection as its own device path
+ * and rejects a write whose size does not match that collection.  Port adapters
+ * therefore route short/long writes to the matching collection and merge the
+ * replies (the firmware answers every request as a long report, so a short
+ * request's reply only shows up on the long collection there).
  */
+
+import {
+  HIDPP_LONG_REPORT_ID,
+  HIDPP_SHORT_REPORT_ID,
+  HIDPP_USAGE_LONG,
+  HIDPP_USAGE_PAGE,
+  HIDPP_USAGE_SHORT,
+} from '../hidpp-transport.js'
 
 export const LOGITECH_VENDOR_ID = 0x046d
 export const LOGITECH_PRO_X_TKL_RAPID_PID = 0xc35b
-export const HIDPP_USAGE_PAGE = 0xff00
-export const HIDPP_USAGE = 0x01
-export const HIDPP_SHORT_REPORT_ID = 0x10
-export const HIDPP_LONG_REPORT_ID = 0x11
+
+export {
+  HIDPP_LONG_REPORT_ID,
+  HIDPP_SHORT_REPORT_ID,
+  HIDPP_USAGE_LONG,
+  HIDPP_USAGE_PAGE,
+}
+/** Vendor collection that accepts HID++ short (0x10) reports. */
+export const HIDPP_USAGE = HIDPP_USAGE_SHORT
 export const HIDPP_DEVICE_INDEX = 0xff
 export const HIDPP_FEATURE_ROOT = 0x0000
 export const HIDPP_FEATURE_RGB_EFFECTS = 0x8071
@@ -449,16 +471,26 @@ export function createLogitechHidppDriver() {
   return {
     id: 'logitech-hidpp',
     displayName: 'Logitech G PRO X TKL RAPID',
-    // Hardware smoke-tested on macOS: onboard-mode gating, firmware
+    // Hardware smoke-tested on macOS and Windows: onboard-mode gating, firmware
     // Fixed/Breathing status effects, fn9 profile restore, host-mode skip.
     verified: true,
-    filters: [{
-      vendorId: LOGITECH_VENDOR_ID,
-      productId: LOGITECH_PRO_X_TKL_RAPID_PID,
-      usagePage: HIDPP_USAGE_PAGE,
-      usage: HIDPP_USAGE,
-      linuxInterface: 2,
-    }],
+    filters: [
+      {
+        vendorId: LOGITECH_VENDOR_ID,
+        productId: LOGITECH_PRO_X_TKL_RAPID_PID,
+        usagePage: HIDPP_USAGE_PAGE,
+        usage: HIDPP_USAGE,
+        linuxInterface: 2,
+      },
+      {
+        // Windows exposes the long-report collection as a separate WebHID
+        // device; the picker needs this filter for the browser channel.
+        vendorId: LOGITECH_VENDOR_ID,
+        productId: LOGITECH_PRO_X_TKL_RAPID_PID,
+        usagePage: HIDPP_USAGE_PAGE,
+        usage: HIDPP_USAGE_LONG,
+      },
+    ],
     capabilities: {
       zones: ['ambient'],
       defaultZones: ['ambient'],
@@ -473,6 +505,13 @@ export function createLogitechHidppDriver() {
       defaultColorMode: 'state',
       defaultMotion: 'breath',
       defaultSingleColor: '#FFD9A0',
+      // The firmware paints one effect at a time and a flash becomes a static
+      // colour swap, so give alerts enough hold time to read on a
+      // whole-keyboard light (and to survive a cold takeover).
+      flashStyles: {
+        error: { durationMs: 600 },
+        attention: { durationMs: 300 },
+      },
     },
 
     match(desc) {
@@ -500,6 +539,7 @@ export function createLogitechHidppDriver() {
         breathingIndex: -1,
         lastEffect: null,
         lastMotion: null,
+        flashId: null,
         breathingSetAt: 0,
         breathingPeriod: 0,
         pendingKey: null,
@@ -513,7 +553,10 @@ export function createLogitechHidppDriver() {
         await drainInput(port)
         session.featureIndex = await findFeatureIndex(session, HIDPP_FEATURE_RGB_EFFECTS)
         if (!session.featureIndex) {
-          throw new Error('Logitech keyboard does not expose RGB_EFFECTS (0x8071)')
+          throw new Error(
+            'Logitech keyboard did not answer the HID++ handshake (RGB_EFFECTS 0x8071); '
+            + 'wake it with a key press and, in a Windows browser, authorize both HID++ collections, then rescan',
+          )
         }
         session.profileIndex = await findFeatureIndex(session, HIDPP_FEATURE_PROFILE_MANAGEMENT)
         session.previous = await readSwControl(session)
@@ -589,6 +632,29 @@ export function createLogitechHidppDriver() {
       const qr = Math.min(255, Math.round(normalized.r / COLOR_QUANTIZATION) * COLOR_QUANTIZATION)
       const qg = Math.min(255, Math.round(normalized.g / COLOR_QUANTIZATION) * COLOR_QUANTIZATION)
       const qb = Math.min(255, Math.round(normalized.b / COLOR_QUANTIZATION) * COLOR_QUANTIZATION)
+
+      // Alert flashes are 0.5-1.1 s long while the colour-stability debounce is
+      // 250 ms and the next breathing trough can be seconds away.  Waiting for
+      // either would outlast the flash, so paint it as one static colour for
+      // the whole flash and let the base effect return when it ends.
+      const flashKind = options.flash === 'error' || options.flash === 'attention'
+        ? options.flash
+        : null
+      if (flashKind) {
+        const flashId = options.flashId ?? flashKind
+        if (session.flashId === flashId) return
+        const scale = brightness / 100
+        const flashArgs = staticEffectArgs(
+          session.staticEffectIndex,
+          Math.round(qr * scale),
+          Math.round(qg * scale),
+          Math.round(qb * scale),
+        )
+        await commitEffect(session, flashArgs, `flash:${flashId}`, 'steady', 0)
+        session.flashId = flashId
+        return
+      }
+      session.flashId = null
 
       let key
       let args

@@ -89,6 +89,8 @@ To add a brand-new vendor protocol (for example Wooting, Razer, Keychron Hall-Ef
 
 > The 2 × 3 presentation matrix (`single`/`state` × `steady`/`breath`/`flow`) lives in `src/core/lighting.js`. A driver only declares capabilities, lamp geometry and optional presentation defaults; it never implements a semantic state machine.
 
+> **Windows top-level collections**: Windows exposes each HID top-level collection as its own device path, so a vendor interface that uses short and long report ids (Logitech HID++ `0x10`/`0x11`) shows up as two collections. The `node-hid` and WebHID port adapters group sibling collections of one interface into a single port, route `writeOutput(reportId, ...)` to the collection that accepts that report size, and merge input from every collection. A driver only ever sees the primary descriptor, so `port.writeOutput(...)` / `port.readInput(...)` keep working unchanged.
+
 ## Verification expectations
 
 - Set `"verified": true` only after testing the profile or driver on the physical device; protocol-only support stays `false`.

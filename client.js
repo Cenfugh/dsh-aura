@@ -807,6 +807,7 @@ var AuraController = class {
     this.currentIntervalMs = 0;
     this.lastScanAt = 0;
     this.lastLiveAtMs = 0;
+    this.prewarmUntilMs = 0;
     this.vendorYieldUntilMs = 0;
     this.vendorYield = null;
     this.releaseTask = null;
@@ -942,6 +943,7 @@ var AuraController = class {
       this.previewRetireUntilMs = 0;
       this.vendorYield = null;
       this.vendorYieldUntilMs = 0;
+      this.prewarmUntilMs = 0;
       await this.releaseAll();
       this._notify();
       return;
@@ -963,6 +965,23 @@ var AuraController = class {
     this._reconcileLoop();
     this._notify();
   }
+  /**
+   * Acquire the device ahead of an imminent preview.  A cold takeover takes a
+   * few hundred milliseconds, which is longer than an alert flash, so without
+   * this the flash could be over before the first frame reaches the wire.
+   */
+  async prewarm(holdMs = 5e3) {
+    if (this.disposed || !this.config.enabled) return;
+    if (this.sinks.size > 0) return;
+    this.prewarmUntilMs = Math.max(this.prewarmUntilMs, Date.now() + Math.max(1e3, holdMs));
+    try {
+      await this.scanNow();
+      if (this.sinks.size === 0 && this.detectedDevices.length > 0 && this.lastError === null && !this.vendorYield) {
+        await this.scanNow();
+      }
+    } catch {
+    }
+  }
   preview(kind, durationMs = 3500) {
     const clampedMs = Math.max(PREVIEW_MIN_MS, Math.min(PREVIEW_MAX_MS, Number(durationMs) || 3500));
     const now = Date.now();
@@ -978,6 +997,7 @@ var AuraController = class {
     }
     this.previewProgram = preview;
     this.previewUntilMs = now + clampedMs;
+    this.prewarmUntilMs = 0;
     this._previewTimer = setTimeout(() => {
       this._previewTimer = null;
       this._beginPreviewRetire(Date.now());
@@ -1005,6 +1025,10 @@ var AuraController = class {
   }
   shouldOwnHardware(nowMs = Date.now()) {
     if (this.disposed || !this.config.enabled) return false;
+    if (nowMs < this.prewarmUntilMs) {
+      this.lastLiveAtMs = nowMs;
+      return true;
+    }
     const program = this._effectiveProgram(nowMs);
     if (programIsLive(program, nowMs, this._primaryOptions())) {
       this.lastLiveAtMs = nowMs;
@@ -1231,10 +1255,15 @@ var AuraController = class {
     const acquiredAt = sink.acquiredAtMs || 0;
     const sinceAcquire = acquiredAt > 0 ? nowMs - acquiredAt : Number.POSITIVE_INFINITY;
     const takeoverGain = sinceAcquire < TAKEOVER_RAMP_MS ? TAKEOVER_FLOOR + (1 - TAKEOVER_FLOOR) * smoothstep012(sinceAcquire / TAKEOVER_RAMP_MS) : 1;
+    const flashKind = program?.flash?.kind ?? null;
+    const flashActive = Boolean(
+      flashKind && nowMs - program.flash.startedAtMs < flashDurationMs(flashKind, options)
+    );
     const renderOptions = {
       ...options,
       preview: Boolean(this.previewProgram && nowMs < this.previewUntilMs),
-      flash: program?.flash?.kind ?? null,
+      flash: flashActive ? flashKind : null,
+      flashId: flashActive ? program.flash.id : null,
       flowPhase,
       takeoverGain,
       // While the cold takeover ramp is still running, do not additionally fade
@@ -3221,13 +3250,20 @@ var melgeek_made90_default = {
   ]
 };
 
+// src/core/hidpp-transport.js
+var HIDPP_USAGE_PAGE = 65280;
+var HIDPP_USAGE_SHORT = 1;
+var HIDPP_USAGE_LONG = 2;
+var HIDPP_SHORT_REPORT_ID = 16;
+var HIDPP_LONG_REPORT_ID = 17;
+function hidppUsageForReport(reportId) {
+  return reportId === HIDPP_LONG_REPORT_ID ? HIDPP_USAGE_LONG : HIDPP_USAGE_SHORT;
+}
+
 // src/core/drivers/logitech-hidpp.js
 var LOGITECH_VENDOR_ID = 1133;
 var LOGITECH_PRO_X_TKL_RAPID_PID = 50011;
-var HIDPP_USAGE_PAGE = 65280;
-var HIDPP_USAGE = 1;
-var HIDPP_SHORT_REPORT_ID = 16;
-var HIDPP_LONG_REPORT_ID = 17;
+var HIDPP_USAGE = HIDPP_USAGE_SHORT;
 var HIDPP_DEVICE_INDEX = 255;
 var HIDPP_FEATURE_ROOT = 0;
 var HIDPP_FEATURE_RGB_EFFECTS = 32881;
@@ -3656,16 +3692,26 @@ function createLogitechHidppDriver() {
   return {
     id: "logitech-hidpp",
     displayName: "Logitech G PRO X TKL RAPID",
-    // Hardware smoke-tested on macOS: onboard-mode gating, firmware
+    // Hardware smoke-tested on macOS and Windows: onboard-mode gating, firmware
     // Fixed/Breathing status effects, fn9 profile restore, host-mode skip.
     verified: true,
-    filters: [{
-      vendorId: LOGITECH_VENDOR_ID,
-      productId: LOGITECH_PRO_X_TKL_RAPID_PID,
-      usagePage: HIDPP_USAGE_PAGE,
-      usage: HIDPP_USAGE,
-      linuxInterface: 2
-    }],
+    filters: [
+      {
+        vendorId: LOGITECH_VENDOR_ID,
+        productId: LOGITECH_PRO_X_TKL_RAPID_PID,
+        usagePage: HIDPP_USAGE_PAGE,
+        usage: HIDPP_USAGE,
+        linuxInterface: 2
+      },
+      {
+        // Windows exposes the long-report collection as a separate WebHID
+        // device; the picker needs this filter for the browser channel.
+        vendorId: LOGITECH_VENDOR_ID,
+        productId: LOGITECH_PRO_X_TKL_RAPID_PID,
+        usagePage: HIDPP_USAGE_PAGE,
+        usage: HIDPP_USAGE_LONG
+      }
+    ],
     capabilities: {
       zones: ["ambient"],
       defaultZones: ["ambient"],
@@ -3679,7 +3725,14 @@ function createLogitechHidppDriver() {
     presentation: {
       defaultColorMode: "state",
       defaultMotion: "breath",
-      defaultSingleColor: "#FFD9A0"
+      defaultSingleColor: "#FFD9A0",
+      // The firmware paints one effect at a time and a flash becomes a static
+      // colour swap, so give alerts enough hold time to read on a
+      // whole-keyboard light (and to survive a cold takeover).
+      flashStyles: {
+        error: { durationMs: 600 },
+        attention: { durationMs: 300 }
+      }
     },
     match(desc) {
       if (!desc) return false;
@@ -3703,6 +3756,7 @@ function createLogitechHidppDriver() {
         breathingIndex: -1,
         lastEffect: null,
         lastMotion: null,
+        flashId: null,
         breathingSetAt: 0,
         breathingPeriod: 0,
         pendingKey: null,
@@ -3716,7 +3770,9 @@ function createLogitechHidppDriver() {
         await drainInput(port);
         session.featureIndex = await findFeatureIndex(session, HIDPP_FEATURE_RGB_EFFECTS);
         if (!session.featureIndex) {
-          throw new Error("Logitech keyboard does not expose RGB_EFFECTS (0x8071)");
+          throw new Error(
+            "Logitech keyboard did not answer the HID++ handshake (RGB_EFFECTS 0x8071); wake it with a key press and, in a Windows browser, authorize both HID++ collections, then rescan"
+          );
         }
         session.profileIndex = await findFeatureIndex(session, HIDPP_FEATURE_PROFILE_MANAGEMENT);
         session.previous = await readSwControl(session);
@@ -3782,6 +3838,22 @@ function createLogitechHidppDriver() {
       const qr = Math.min(255, Math.round(normalized.r / COLOR_QUANTIZATION) * COLOR_QUANTIZATION);
       const qg = Math.min(255, Math.round(normalized.g / COLOR_QUANTIZATION) * COLOR_QUANTIZATION);
       const qb = Math.min(255, Math.round(normalized.b / COLOR_QUANTIZATION) * COLOR_QUANTIZATION);
+      const flashKind = options.flash === "error" || options.flash === "attention" ? options.flash : null;
+      if (flashKind) {
+        const flashId = options.flashId ?? flashKind;
+        if (session.flashId === flashId) return;
+        const scale = brightness / 100;
+        const flashArgs = staticEffectArgs(
+          session.staticEffectIndex,
+          Math.round(qr * scale),
+          Math.round(qg * scale),
+          Math.round(qb * scale)
+        );
+        await commitEffect(session, flashArgs, `flash:${flashId}`, "steady", 0);
+        session.flashId = flashId;
+        return;
+      }
+      session.flashId = null;
       let key;
       let args;
       let effectPeriod = 0;
@@ -4365,11 +4437,12 @@ function createWorkerInterval(callback, intervalMs) {
 }
 var WebHidPort = class {
   /**
-   * @param {HIDDevice} device
+   * @param {HIDDevice | HIDDevice[]} devices one device, or every collection
+   *   device of the same physical interface
    * @param {{ vendorId: number, productId: number, productName: string, usagePage: number, usage: number, interfaceNumber: number }} info
    */
-  constructor(device, info) {
-    this.device = device;
+  constructor(devices, info) {
+    this.devices = Array.isArray(devices) ? devices : [devices];
     this.info = info;
     this.closed = false;
     this.inbox = [];
@@ -4384,18 +4457,39 @@ var WebHidPort = class {
       for (const wake of this.waiters) wake();
       this.waiters.clear();
     };
-    this.device.addEventListener("inputreport", this._onInput);
+    for (const device of this.devices) {
+      device.addEventListener("inputreport", this._onInput);
+    }
+  }
+  /** Pick the device that declares the collection for this report id. */
+  _deviceFor(reportId) {
+    if (this.devices.length === 1) return this.devices[0];
+    const usage = hidppUsageForReport(reportId);
+    return this.devices.find(
+      (device) => Array.isArray(device.collections) && device.collections.some(
+        (collection) => collection.usagePage === HIDPP_USAGE_PAGE && collection.usage === usage
+      )
+    ) ?? this.devices[0];
+  }
+  _assertOpen() {
+    if (this.closed || !this.devices.some((device) => device.opened)) {
+      throw new Error("WebHID device is not open");
+    }
   }
   async writeOutput(reportId, payload) {
-    if (this.closed || !this.device.opened) throw new Error("WebHID device is not open");
-    await this.device.sendReport(reportId & 255, payload);
+    this._assertOpen();
+    const device = this._deviceFor(reportId);
+    if (!device.opened) throw new Error("WebHID device is not open");
+    await device.sendReport(reportId & 255, payload);
   }
   async sendFeature(reportId, payload) {
-    if (this.closed || !this.device.opened) throw new Error("WebHID device is not open");
-    await this.device.sendFeatureReport(reportId & 255, payload);
+    this._assertOpen();
+    const device = this._deviceFor(reportId);
+    if (!device.opened) throw new Error("WebHID device is not open");
+    await device.sendFeatureReport(reportId & 255, payload);
   }
   async readInput(timeoutMs) {
-    if (this.closed || !this.device.opened) return null;
+    if (this.closed || !this.devices.some((device) => device.opened)) return null;
     if (this.inbox.length > 0) {
       return this.inbox.shift() ?? null;
     }
@@ -4414,16 +4508,15 @@ var WebHidPort = class {
   async close() {
     if (this.closed) return;
     this.closed = true;
-    this.device.removeEventListener("inputreport", this._onInput);
+    for (const device of this.devices) {
+      device.removeEventListener("inputreport", this._onInput);
+    }
     for (const wake of this.waiters) wake();
     this.waiters.clear();
     this.inbox.length = 0;
-    if (this.device.opened) {
-      try {
-        await this.device.close();
-      } catch {
-      }
-    }
+    await Promise.allSettled(this.devices.map(async (device) => {
+      if (device.opened) await device.close();
+    }));
   }
 };
 function descriptorsFromWebHidDevice(device) {
@@ -4450,22 +4543,51 @@ function descriptorsFromWebHidDevice(device) {
 async function discoverWebHidPorts(registry) {
   const support = getWebHidSupport();
   if (!support.supported) return [];
-  const devices = await navigator.hid.getDevices();
+  const granted = await navigator.hid.getDevices();
+  const entries = granted.map((device) => ({
+    device,
+    descriptors: descriptorsFromWebHidDevice(device)
+  }));
+  const claimed = /* @__PURE__ */ new Set();
   const out = [];
   let idx = 0;
-  for (const device of devices) {
-    const descs = descriptorsFromWebHidDevice(device);
-    const matchedDesc = descs.find((d) => Boolean(registry.resolveDriver(d)));
+  for (const entry of entries) {
+    if (claimed.has(entry)) continue;
+    const matchedDesc = entry.descriptors.find((d) => Boolean(registry.resolveDriver(d)));
     if (!matchedDesc) continue;
+    claimed.add(entry);
+    const members = [entry];
+    if (matchedDesc.usagePage === HIDPP_USAGE_PAGE && matchedDesc.usage === HIDPP_USAGE_SHORT) {
+      for (const other of entries) {
+        if (claimed.has(other)) continue;
+        if (other.device.vendorId !== entry.device.vendorId || other.device.productId !== entry.device.productId) continue;
+        const sibling = other.descriptors.some(
+          (d) => d.usagePage === HIDPP_USAGE_PAGE && d.usage === HIDPP_USAGE_LONG
+        );
+        if (!sibling) continue;
+        claimed.add(other);
+        members.push(other);
+      }
+    }
+    const devices = members.map((member) => member.device);
     const key = `webhid:${matchedDesc.vendorId}:${matchedDesc.productId}:${matchedDesc.usagePage}:${matchedDesc.usage}:${idx++}`;
     out.push({
       key,
       descriptor: matchedDesc,
       async open() {
-        if (!device.opened) {
-          await device.open();
+        const opened = [];
+        try {
+          for (const device of devices) {
+            if (!device.opened) {
+              await device.open();
+              opened.push(device);
+            }
+          }
+          return new WebHidPort(devices, matchedDesc);
+        } catch (error) {
+          await Promise.allSettled(opened.map((device) => device.close()));
+          throw error;
         }
-        return new WebHidPort(device, matchedDesc);
       }
     });
   }

@@ -12,16 +12,19 @@ All notable changes to this project are documented in this file. The format is b
 - Logitech onboard-mode gating and profile restore: only take over while the keyboard runs its onboard profile, skip host-layer ownership (G HUB or another process), and reactivate the saved onboard profile with `0x8101 fn9 Configure` on release so the onboard lighting returns.
 - Show a persistent "Host lighting layer active: takeover skipped" hint in Settings and `aura_control status` when the host lighting layer is owned by G HUB or another process (host and WebHID channels).
 - Open macOS vendor HID interfaces non-exclusively so G HUB keeps seeing the keyboard while dsh-aura owns it.
+- Windows support for the Logitech driver. Windows lists the HID++ short (`0x10`, usage `0x01`) and long (`0x11`, usage `0x02`) reports as two top-level collections with separate device paths, rejects a write whose size does not match the collection, and answers every request with a long report. Enumeration now merges the two collections into one port, routes short/long writes to the matching collection, and merges input from both; the WebHID adapter applies the same grouping when the browser exposes the long collection as a separate device. Hardware smoke-tested on Windows 11 with `node-hid`.
 
 ### Changed
 
 - Lower the `engines.dsh` floor from `0.2.2-rc.5` to `0.2.2-rc.1`. The old floor tracked the tested build, not a required API: every contract this plugin uses already exists in `0.2.2-rc.1` — `configEditor.edit(entry, change)`, `connection.fetch.register` with `requestBody: 'buffered'`, `tools.register` with `parameters` / `output.render` / `isConcurrencySafe`, the client `slots.register` options for `settings.section` and `settings.section.icon`, `locale.register` / `locale.bind`, and the loader's `Schema.volatile()` + `loader/volatile-update` in-place commit path. `0.2.2-rc.5` stays the hardware-tested build.
+- `NodeHidPort` now owns one or more collection handles instead of a single handle (Windows HID++ short/long split); construct ports through `discoverNodeHidPorts()` rather than instantiating the adapter directly.
 
 ### Fixed
 
+- Logitech status lighting: render `error` / `attention` alerts as an immediate static firmware effect instead of waiting for the 250ms colour debounce and the next breathing trough, which outlasted a 0.2-1.1s flash and made the alert invisible. The device presentation holds the alert long enough to read, and `preview` prewarms the HID handle so a cold takeover cannot finish after the flash is over.
+- Pass a flash to drivers only while it is still playing. The program's `flash` field survives until the next program event, so a firmware-effect device kept the static alert colour for the whole preview/program and the sustained amber breathing never appeared; the driver now switches back to the base effect as soon as the alert ends.
 - Harden Logitech profile discovery with a CRC32-validated user directory and a dynamic-length fallback, so a torn or resized directory is skipped instead of activating a wrong profile.
 - Keep the vendor-yield cooldown from freezing rendering of other devices that already have an active sink.
-
 - Report configuration persistence truthfully: return `queued` until `configEditor.edit` resolves, surface editor rejections and a `persist` status block, retry transient write failures, and keep pending writes across disable/reload.
 - Write only the fields changed during the current debounce window so an external edit made by another writer is not overwritten by the plugin's stale full snapshot.
 - Persist discrete controls (`enabled`, `transportMode`, `driverId`, `zones`, `colorMode`, `motion`) and `aura_control configure` before the call returns; continuous sliders keep the debounce.

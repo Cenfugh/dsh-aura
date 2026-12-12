@@ -22,7 +22,7 @@
 - **可扩展硬件核心（`dsh-aura/core`）**：
   - 设备无关的 **2 × 3 灯效矩阵** —— `colorMode`（`single` / `state`）× `motion`（`steady` / `breath` / `flow`）。同一套语义程序可以渲染到 201 颗灯的矩阵灯箱、灯条或单灯 VIA 键盘。
   - 内置 **MelGeek MADE90** 驱动：2.4GHz 接收器（`0x3854:0x0303`）已通过硬件实测，可独立控制 **201 颗顶部氛围灯**，不影响按键背光。MADE90 有线模式走通用匹配，属于 best-effort。通用 **QMK / VIA** RGB Matrix 驱动覆盖其他键盘，但只做到协议层支持，未做硬件实测。
-  - 内置 **Logitech G PRO X TKL RAPID** 驱动（`0x046D:0xC35B`，HID++ 2.0）：整键盘固件常亮/呼吸状态灯（状态色 + 速度），macOS 已通过真机 smoke；只在键盘板载模式接管，释放时用 fn9 恢复板载光效，host 灯光层被占用（G HUB 或其他进程）时会跳过并提示，不要求退出 G HUB。
+  - 内置 **Logitech G PRO X TKL RAPID** 驱动（`0x046D:0xC35B`，HID++ 2.0）：整键盘固件常亮/呼吸状态灯（状态色 + 速度），macOS 与 Windows 均已通过真机 smoke；只在键盘板载模式接管，释放时用 fn9 恢复板载光效，host 灯光层被占用（G HUB 或其他进程）时会跳过并提示，不要求退出 G HUB。
   - 新设备只需声明 `color` / `motions` / `flowStyles` / 灯区、灯珠几何和呈现默认值，不需要写状态机。
 
 ---
@@ -34,9 +34,9 @@
 | DSH | `>=0.2.2-rc.1 <0.3.0`；硬件实测 `0.2.2-rc.5`；`0.2.2-rc.1` 已按插件用到的接口核对 |
 | Node（DSH Host） | `>=24.9.0`（DSH 自身要求） |
 | Node（仅 `dsh-aura/core`） | `>=20.10.0` |
-| 操作系统 | macOS：MADE90 2.4GHz 与 Logitech G PRO X TKL RAPID 已实测。Linux：需要 `hidraw` + udev；Logitech 未真机验证。Windows：node-hid 或 WebHID；HID 访问是独占的，且 Logitech 的 HID++ short/long TLC 拆分尚未处理，暂不作为支持平台。 |
-| 浏览器 WebHID | 基于 Chromium 的 Chrome / Edge / Opera。Firefox 和 Safari 不提供 WebHID。 |
-| 硬件 | MADE90 2.4GHz：已验证。MADE90 有线：best-effort。Logitech G PRO X TKL RAPID：macOS 已验证（整键盘固件常亮/呼吸，G HUB 共存）；Linux 未实测，Windows 暂不支持。QMK/VIA 通用驱动：协议层支持，未做硬件实测。 |
+| 操作系统 | macOS：MADE90 2.4GHz 与 Logitech G PRO X TKL RAPID 已实测。Windows：Logitech 的 Host（`node-hid`）通道已在 Windows 11 实测，HID++ short/long 集合会合并为同一个端口；MADE90 驱动在 Windows 上协议可用但未真机验证。Linux：需要 `hidraw` + udev；Logitech 未真机验证。 |
+| 浏览器 WebHID | 基于 Chromium 的 Chrome / Edge / Opera。Firefox 和 Safari 不提供 WebHID。Windows 上浏览器会把 HID++ 的 short/long 集合列为两个设备，首次授权时请把两者都选中（该通道的 Windows 合并逻辑已实现，但未做浏览器真机验证；同型号键盘只支持一把）。 |
+| 硬件 | MADE90 2.4GHz：已验证。MADE90 有线：best-effort。Logitech G PRO X TKL RAPID：macOS 与 Windows 已验证（整键盘固件常亮/呼吸，G HUB 共存）；Linux 未实测。QMK/VIA 通用驱动：协议层支持，未做硬件实测。 |
 
 `dsh-aura` 仍处于 1.0 之前：配置和 `dsh-aura/core` API 可能在小版本之间变化。如果你把 core 嵌入自己的项目，建议锁定版本。
 
@@ -46,10 +46,13 @@
 
 G HUB 不需要退出。驱动以非独占方式打开厂商 HID 接口，G HUB 始终能看到键盘。它**只在键盘处于板载内存模式时接管**（`0x8101 fn6` 的 mode 非 0）；如果 host 灯光层已被占用（mode 0，G HUB 或另一个进程），驱动直接跳过，不碰 host lighting 层。接管时会记录当前板载 profile 的 id / length / crc，释放时先 `mode 3`，再用 **fn9 `Configure`** 重新激活该 profile，板载光效就会恢复。
 
-- 已验证：macOS + G HUB 2026.8，`0x046D:0xC35B`；板载模式接管 + fn9 恢复；host 灯光层被占用时跳过，并在设置页 / `aura_control status` 显示“Host 灯光层被占用：已跳过接管”的持久提示。
+Windows 会把同一个厂商接口拆成两个顶层集合：short 报告（usage `0x01`）和 long 报告（usage `0x02`）。Host 端发现设备时会把它们合并成一个端口：`0x10` 短请求写到 short 集合，`0x11` 长请求写到 long 集合，读取时同时监听两个集合——因为固件总是用 long 包回复，短请求的回包只会在 long 集合上出现。macOS / Linux 只暴露一个集合，行为保持不变。
+
+- 已验证：macOS + G HUB 2026.8，以及 Windows 11 + `node-hid`，`0x046D:0xC35B`；板载模式接管 + fn9 恢复；host 灯光层被占用时跳过，并在设置页 / `aura_control status` 显示“Host 灯光层被占用：已跳过接管”的持久提示。
 - 状态灯由键盘固件的 Fixed / Breathing effect 渲染（`steady` / `breath`）；颜色随 dsh 状态切换，host 只在状态变化时写一次 `0x8071`，不做逐键 `0x8081` 流式刷新。
+- 错误 / 待确认告警在固件上表现为一次静态色闪烁（固件同一时刻只有一个 effect），驱动会跳过 250ms 稳定去抖和呼吸最暗点等待，立即上色并保持整个闪烁时长；预览前会先预热 HID 句柄，避免冷接管耗时超过闪烁本身。
 - 状态色变化会先量化并稳定 250ms，再等到当前呼吸的**最暗点**才写 effect，避免 preview 闪烁或亮处切换导致呼吸被重置。
-- 平台范围：macOS 已验证；Linux 未真机验证；Windows 因 HID++ short/long TLC 拆分暂不支持。
+- 平台范围：macOS 与 Windows（Host `node-hid`）已验证；Windows 浏览器 WebHID 走同样的 short/long 集合合并，但尚未做浏览器真机验证，首次授权时需同时选中两个集合；Linux 未真机验证。
 - 不读 G HUB 私有配置；只读键盘自己的 user directory / profile 描述符。
 - 只写 volatile 效果，不写键盘板载 Flash / NV 配置。
 - 目前 dsh-aura 的状态色是**整键盘单色**（`steady` / `breath`）；逐键 `0x8081` 空间灯效计划在后续版本提供。
@@ -183,7 +186,7 @@ controller.setProgram(program)
 
 ## 排障
 
-- **macOS 或 Windows 上出现 `exclusive access` / `device already open`**：键盘可能处于休眠状态，另一个灯效软件（MelGeek Hive、OpenRGB 等）仍占用 Raw HID 集合，或休眠 / 唤醒后残留了旧句柄。插件在接管或写入失败时会先把键盘归还再关闭；当同一设备以新的 HID 路径重新枚举时，也会释放旧 sink。按一下键盘唤醒，关闭其他灯效软件，然后点击 **重新扫描**。Windows 上如果句柄仍被占用，重新插拔键盘或接收器。
+- **macOS 或 Windows 上出现 `exclusive access` / `device already open`**：键盘可能处于休眠状态，另一个灯效软件（MelGeek Hive、OpenRGB 等）仍占用 Raw HID 集合，或休眠 / 唤醒后残留了旧句柄。插件在接管或写入失败时会先把键盘归还再关闭；当同一设备以新的 HID 路径重新枚举时，也会释放旧 sink。按一下键盘唤醒，关闭其他灯效软件，然后点击 **重新扫描**。Windows 的 HID 句柄通常可共享，但仍可能被独占打开的厂商软件挡住：关掉该软件后重新插拔键盘或接收器。
 - **Linux：能检测到设备但无法打开**：检查上面的 udev 规则，并确认当前用户可以读取 `hidraw` 节点（`ls -l /dev/hidraw*`）。修改用户组后需要重新登录。
 - **键盘休眠时没有效果**：Raw HID 写入无法可靠唤醒休眠中的键盘。先按键唤醒，再预览或重新扫描。
 - **`node-hid` 不可用**：插件仍会继续运行并回退到浏览器 WebHID；设置面板会显示当前使用的通道。
@@ -195,7 +198,7 @@ controller.setProgram(program)
 
 | 命令 | 需要硬件 | 覆盖内容 |
 | :--- | :---: | :--- |
-| `npm test` | 否 | 40 个确定性测试套件：CRC / 0x0F / VIA / HID++ 编解码、Mock HID 端口上的驱动生命周期、preview/trough/release flush、板载 profile 检测 / fn9 恢复、目录 CRC 校验与动态长度、profile id/location 匹配、2×3 灯效矩阵、director 事件账本、controller 释放 / 重扫 / host 模式跳过与提示、插件路由 / 工具接线、配置持久化（排队 / 失败 / 重载恢复 / 并发写） |
+| `npm test` | 否 | 48 个确定性测试套件：CRC / 0x0F / VIA / HID++ 编解码、Mock HID 端口上的驱动生命周期、preview/trough/release flush、板载 profile 检测 / fn9 恢复、目录 CRC 校验与动态长度、profile id/location 匹配、Windows HID++ short/long 集合合并与路由、无 serial 的同型号键盘分组、WebHID 单设备双集合、短闪存告警（error/attention）即时静态色、告警结束后回到呼吸、预览预热、2×3 灯效矩阵、director 事件账本、controller 释放 / 重扫 / host 模式跳过与提示、插件路由 / 工具接线、配置持久化（排队 / 失败 / 重载恢复 / 并发写） |
 | `npm run simulate` | 否 | 交互式预览控制台：选择灯珠类型并实时编辑颜色模式 / 动态 / 亮度 / 节奏，每一帧都由真实的 `renderProgram()` 渲染；另外还有完整的 `AuraController` + 驱动回放，运行在内存 Raw HID 端口上 |
 | `npm run doctor` | 是 | 枚举匹配的 Raw HID 接口 |
 | `npm run smoke` | 是 | 真机五阶段氛围灯序列和干净交还 |

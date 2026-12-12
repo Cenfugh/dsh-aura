@@ -480,6 +480,11 @@ export function apply(ctx, rawConfig) {
     if (action === 'preview') {
       const kind = VALID_PREVIEW_KINDS.has(args.effect) ? args.effect : 'completed'
       const durationMs = typeof args.durationMs === 'number' ? args.durationMs : 3500
+      if (config.enabled && config.transportMode !== 'webhid') {
+        // Warm the HID handle before the flash starts: opening a cold keyboard
+        // takes longer than the flash itself.
+        await hostController.prewarm()
+      }
       hostController.preview(kind, durationMs)
       if (dirtyKeys.size > 0) {
         schedulePersist(Math.max(PERSIST_DEBOUNCE_MS, durationMs + 700))

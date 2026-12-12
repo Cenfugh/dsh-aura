@@ -6,6 +6,7 @@ import {
   BASE_CROSSFADE_MS,
   TONE_TO_STATE,
   createProgram,
+  flashDurationMs,
   programFromSnapshot,
   snapshotFromProgram,
   resolvePresentation,
@@ -146,6 +147,8 @@ export class AuraController {
     this.currentIntervalMs = 0
     this.lastScanAt = 0
     this.lastLiveAtMs = 0
+    /** Keeps a freshly acquired device owned until an imminent preview starts. */
+    this.prewarmUntilMs = 0
     this.vendorYieldUntilMs = 0
     this.vendorYield = null
     this.releaseTask = null
@@ -291,6 +294,7 @@ export class AuraController {
       this.previewRetireUntilMs = 0
       this.vendorYield = null
       this.vendorYieldUntilMs = 0
+      this.prewarmUntilMs = 0
       await this.releaseAll()
       this._notify()
       return
@@ -317,6 +321,30 @@ export class AuraController {
     this._notify()
   }
 
+  /**
+   * Acquire the device ahead of an imminent preview.  A cold takeover takes a
+   * few hundred milliseconds, which is longer than an alert flash, so without
+   * this the flash could be over before the first frame reaches the wire.
+   */
+  async prewarm(holdMs = 5000) {
+    if (this.disposed || !this.config.enabled) return
+    if (this.sinks.size > 0) return
+    this.prewarmUntilMs = Math.max(this.prewarmUntilMs, Date.now() + Math.max(1000, holdMs))
+    try {
+      await this.scanNow()
+      // A scan that was already in flight when prewarm started may have
+      // evaluated shouldOwnHardware() before the hold existed; retry once now
+      // that it is visible.  A failing device (asleep / vendor-owned) stays out
+      // of the retry.
+      if (this.sinks.size === 0
+        && this.detectedDevices.length > 0
+        && this.lastError === null
+        && !this.vendorYield) {
+        await this.scanNow()
+      }
+    } catch { /* the preview still starts; the render loop retries the scan */ }
+  }
+
   preview(kind, durationMs = 3500) {
     const clampedMs = Math.max(PREVIEW_MIN_MS, Math.min(PREVIEW_MAX_MS, Number(durationMs) || 3500))
     const now = Date.now()
@@ -332,6 +360,8 @@ export class AuraController {
     }
     this.previewProgram = preview
     this.previewUntilMs = now + clampedMs
+    // The prewarm hold exists only to bridge acquisition and this preview.
+    this.prewarmUntilMs = 0
     this._previewTimer = setTimeout(() => {
       this._previewTimer = null
       this._beginPreviewRetire(Date.now())
@@ -362,6 +392,10 @@ export class AuraController {
 
   shouldOwnHardware(nowMs = Date.now()) {
     if (this.disposed || !this.config.enabled) return false
+    if (nowMs < this.prewarmUntilMs) {
+      this.lastLiveAtMs = nowMs
+      return true
+    }
     const program = this._effectiveProgram(nowMs)
     if (programIsLive(program, nowMs, this._primaryOptions())) {
       this.lastLiveAtMs = nowMs
@@ -612,10 +646,19 @@ export class AuraController {
     const takeoverGain = sinceAcquire < TAKEOVER_RAMP_MS
       ? TAKEOVER_FLOOR + (1 - TAKEOVER_FLOOR) * smoothstep01(sinceAcquire / TAKEOVER_RAMP_MS)
       : 1
+    const flashKind = program?.flash?.kind ?? null
+    // A flash stays on the program object until the next program event, so the
+    // driver must be told whether it is *still playing*: otherwise a firmware
+    // effect engine holds the alert colour instead of returning to the base
+    // breathing when the flash is over.
+    const flashActive = Boolean(
+      flashKind && nowMs - program.flash.startedAtMs < flashDurationMs(flashKind, options),
+    )
     const renderOptions = {
       ...options,
       preview: Boolean(this.previewProgram && nowMs < this.previewUntilMs),
-      flash: program?.flash?.kind ?? null,
+      flash: flashActive ? flashKind : null,
+      flashId: flashActive ? program.flash.id : null,
       flowPhase,
       takeoverGain,
       // While the cold takeover ramp is still running, do not additionally fade

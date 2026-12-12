@@ -1,7 +1,7 @@
 {
   "name": "dsh-aura",
   "version": "0.2.6",
-  "description": "Ambient peripheral lighting sync for DeepSeek Harness — 2x3 single/state x steady/breath/flow matrix, driverless Raw HID (node-hid + WebHID SSH passthrough), MelGeek MADE90 2.4GHz (verified), Logitech G PRO X TKL RAPID HID++ 2.0 (macOS verified, firmware steady/breath, G HUB coexistence) and generic QMK/VIA support.",
+  "description": "Ambient peripheral lighting sync for DeepSeek Harness — 2x3 single/state x steady/breath/flow matrix, driverless Raw HID (node-hid + WebHID SSH passthrough), MelGeek MADE90 2.4GHz (verified), Logitech G PRO X TKL RAPID HID++ 2.0 (macOS + Windows verified, firmware steady/breath, G HUB coexistence) and generic QMK/VIA support.",
   "license": "MIT",
   "repository": {
     "type": "git",
