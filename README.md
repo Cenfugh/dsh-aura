@@ -31,7 +31,7 @@
 
 | 组件 | 支持 / 验证状态 |
 | :--- | :--- |
-| DSH | `>=0.2.2-rc.5 <0.3.0`；实测 `0.2.2-rc.5` |
+| DSH | `>=0.2.2-rc.1 <0.3.0`；硬件实测 `0.2.2-rc.5`；`0.2.2-rc.1` 已按插件用到的接口核对 |
 | Node（DSH Host） | `>=24.9.0`（DSH 自身要求） |
 | Node（仅 `dsh-aura/core`） | `>=20.10.0` |
 | 操作系统 | macOS：MADE90 2.4GHz 与 Logitech G PRO X TKL RAPID 已实测。Linux：需要 `hidraw` + udev；Logitech 未真机验证。Windows：node-hid 或 WebHID；HID 访问是独占的，且 Logitech 的 HID++ short/long TLC 拆分尚未处理，暂不作为支持平台。 |
@@ -89,7 +89,7 @@ G HUB 不需要退出。驱动以非独占方式打开厂商 HID 接口，G HUB 
 
 ## 安装
 
-> **要求**：DSH `>=0.2.2-rc.5 <0.3.0`。DSH 自身要求 Node `>=24.9.0`；本包的 `engines.node` 下界是 `>=20.10.0`（第一个支持 JSON import attributes 的 Node 版本），因此独立的 `dsh-aura/core` 也可以嵌入 Node 20.10+ 项目。
+> **要求**：DSH `>=0.2.2-rc.1 <0.3.0`（下界取 `0.2.2-rc.1`：插件用到的 Host / Client 接口在该版本已齐备，`0.2.2-rc.5` 为硬件实测版本）。DSH 自身要求 Node `>=24.9.0`；本包的 `engines.node` 下界是 `>=20.10.0`（第一个支持 JSON import attributes 的 Node 版本），因此独立的 `dsh-aura/core` 也可以嵌入 Node 20.10+ 项目。
 
 ```bash
 # 从 npm 安装（0.2.5+）

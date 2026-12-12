@@ -13,6 +13,10 @@ All notable changes to this project are documented in this file. The format is b
 - Show a persistent "Host lighting layer active: takeover skipped" hint in Settings and `aura_control status` when the host lighting layer is owned by G HUB or another process (host and WebHID channels).
 - Open macOS vendor HID interfaces non-exclusively so G HUB keeps seeing the keyboard while dsh-aura owns it.
 
+### Changed
+
+- Lower the `engines.dsh` floor from `0.2.2-rc.5` to `0.2.2-rc.1`. The old floor tracked the tested build, not a required API: every contract this plugin uses already exists in `0.2.2-rc.1` — `configEditor.edit(entry, change)`, `connection.fetch.register` with `requestBody: 'buffered'`, `tools.register` with `parameters` / `output.render` / `isConcurrencySafe`, the client `slots.register` options for `settings.section` and `settings.section.icon`, `locale.register` / `locale.bind`, and the loader's `Schema.volatile()` + `loader/volatile-update` in-place commit path. `0.2.2-rc.5` stays the hardware-tested build.
+
 ### Fixed
 
 - Harden Logitech profile discovery with a CRC32-validated user directory and a dynamic-length fallback, so a torn or resized directory is skipped instead of activating a wrong profile.

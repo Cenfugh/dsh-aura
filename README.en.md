@@ -31,7 +31,7 @@ English | [中文](README.md)
 
 | Component | Supported / verified |
 | :--- | :--- |
-| DSH | `>=0.2.2-rc.5 <0.3.0`; tested with `0.2.2-rc.5` |
+| DSH | `>=0.2.2-rc.1 <0.3.0`; hardware-tested with `0.2.2-rc.5`; `0.2.2-rc.1` checked against the interfaces this plugin uses |
 | Node (DSH host) | `>=24.9.0` (DSH's own requirement) |
 | Node (`dsh-aura/core` only) | `>=20.10.0` |
 | OS | macOS: MADE90 2.4GHz and Logitech G PRO X TKL RAPID tested. Linux: needs `hidraw` + udev; Logitech is not hardware-verified. Windows: node-hid or WebHID; HID access is exclusive, and Logitech's HID++ short/long TLC split is not handled yet, so Windows is not a supported platform. |
@@ -89,7 +89,7 @@ The Settings page exposes colour mode, motion, single colour, brightness, animat
 
 ## Installation
 
-> **Requirements**: DSH `>=0.2.2-rc.5 <0.3.0`. DSH itself requires Node `>=24.9.0`; this package's own `engines.node` floor is `>=20.10.0` (the first Node release with JSON import attributes), so the standalone `dsh-aura/core` export can also be embedded in Node 20.10+ projects.
+> **Requirements**: DSH `>=0.2.2-rc.1 <0.3.0` (the floor is `0.2.2-rc.1`: every Host / Client interface this plugin uses already exists there, while `0.2.2-rc.5` is the hardware-tested build). DSH itself requires Node `>=24.9.0`; this package's own `engines.node` floor is `>=20.10.0` (the first Node release with JSON import attributes), so the standalone `dsh-aura/core` export can also be embedded in Node 20.10+ projects.
 
 ```bash
 # From npm (0.2.5+)
