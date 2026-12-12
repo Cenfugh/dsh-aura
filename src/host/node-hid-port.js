@@ -5,6 +5,11 @@
 
 let cachedModulePromise = null
 
+// macOS opens are exclusive by default.  G HUB's active HID DriverKit
+// extension loses sight of the keyboard when another process holds the vendor
+// collection exclusively, so share the handle instead.
+const OPEN_OPTIONS = process.platform === 'darwin' ? { nonExclusive: true } : null
+
 async function loadNodeHid() {
   if (!cachedModulePromise) {
     cachedModulePromise = import('node-hid')
@@ -100,7 +105,9 @@ export async function discoverNodeHidPorts() {
       key: `node-hid:${pathKey}`,
       descriptor,
       async open() {
-        const handle = await hid.HIDAsync.open(pathKey)
+        const handle = OPEN_OPTIONS
+          ? await hid.HIDAsync.open(pathKey, OPEN_OPTIONS)
+          : await hid.HIDAsync.open(pathKey)
         return new NodeHidPort(handle, descriptor)
       },
     })
