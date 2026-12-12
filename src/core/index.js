@@ -3,6 +3,14 @@
  */
 export { crc16CcittFalse } from './crc16.js'
 export {
+  LINUX_UDEV_RULE_PATH,
+  LINUX_UDEV_GROUP,
+  isPermissionDeniedError,
+  buildUdevRuleLines,
+  buildUdevInstallScript,
+  buildLinuxUdevHint,
+} from './hid-access.js'
+export {
   COLOR_MODES,
   MOTIONS,
   BASE_STATES,
@@ -58,3 +66,19 @@ export {
   encodeViaRgbSet,
   createQmkViaDriver,
 } from './drivers/qmk-via.js'
+export {
+  LOGITECH_VENDOR_ID,
+  LOGITECH_PRO_X_TKL_RAPID_PID,
+  HIDPP_USAGE_PAGE,
+  HIDPP_USAGE,
+  HIDPP_USAGE_LONG,
+  HIDPP_SHORT_REPORT_ID,
+  HIDPP_LONG_REPORT_ID,
+  HIDPP_FEATURE_RGB_EFFECTS,
+  HIDPP_FEATURE_PROFILE_MANAGEMENT,
+  HIDPP_MODE_HOST,
+  HIDPP_MODE_FIRMWARE,
+  encodeHidppPayload,
+  normalizeHidppReport,
+  createLogitechHidppDriver,
+} from './drivers/logitech-hidpp.js'

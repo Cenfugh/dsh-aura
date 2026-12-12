@@ -10,17 +10,22 @@
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import path from 'node:path'
+import { crc32 as nodeCrc32 } from 'node:zlib'
 
 import {
   AuraController,
   DriverRegistry,
   advanceFlowClock,
+  buildLinuxUdevHint,
+  buildUdevInstallScript,
+  buildUdevRuleLines,
   createDefaultDriverRegistry,
   createProgram,
   crc16CcittFalse,
   encodeMelgeekColorChunks,
   encodeMelgeekPacket,
   flashDurationMs,
+  isPermissionDeniedError,
   parseMelgeekWirelessAck,
   previewProgram,
   programFromSnapshot,
@@ -32,6 +37,8 @@ import {
   snapshotFromProgram,
 } from '../src/core/index.js'
 import { buildMelgeekProfileFromHiveCache } from '../scripts/extract-profile.mjs'
+import { NodeHidPort, planNodeHidPorts } from '../src/host/node-hid-port.js'
+import { WebHidPort, discoverWebHidPorts } from '../src/client/web-hid-port.js'
 import { LightingDirector } from '../src/host/state-aggregator.js'
 import { Config as HostConfigSchema, apply as applyHostPlugin, normalizeAuraConfig } from '../index.js'
 
@@ -123,6 +130,67 @@ test('CRC-16/CCITT-FALSE matches standard 123456789 check value 0x29B1', () => {
   const ascii = new TextEncoder().encode('123456789')
   assert.equal(crc16CcittFalse(ascii), 0x29b1)
   assert.equal(crc16CcittFalse(new Uint8Array([0x01])), 0xf1d1)
+})
+
+test('udev rule builder splits identity from interface scope (sticky ATTRS), dedupes, and emits an installer', () => {
+  const logitech = { vendorId: 0x046d, productId: 0xc35b, interfaceNumber: 2, productName: 'PRO X RAPID' }
+  const lines = buildUdevRuleLines([
+    logitech,
+    { ...logitech },
+    { vendorId: 0x3854, productId: 0x0303, interfaceNumber: 2, productName: 'MADE90' },
+  ])
+  assert.equal(lines.length, 4, 'one identity marker + one scoped permission rule per device')
+  // Identity rule: USB-device level only, no permissions.
+  assert.match(lines[0], /ATTRS\{idVendor\}=="046d"/)
+  assert.match(lines[0], /ATTRS\{idProduct\}=="c35b"/)
+  assert.match(lines[0], /ENV\{DSH_AURA_DEV_046D_C35B\}="1"/)
+  assert.equal(lines[0].includes('MODE='), false)
+  // Scoped rule: marker + the single interface attribute (same sysfs level).
+  assert.match(lines[1], /ENV\{DSH_AURA_DEV_046D_C35B\}=="1"/)
+  assert.match(lines[1], /ATTRS\{bInterfaceNumber\}=="02"/)
+  assert.equal(lines[1].includes('idVendor'), false)
+  assert.match(lines[1], /MODE="0660"/)
+  assert.match(lines[1], /GROUP="plugdev"/)
+  assert.match(lines[1], /TAG\+="uaccess"/)
+
+  // A descriptor without a USB interface number keeps the rule device-wide.
+  const wholeDevice = buildUdevRuleLines([{ vendorId: 0x046d, productId: 0xc35b }])
+  assert.equal(wholeDevice.length, 2)
+  assert.equal(wholeDevice[1].includes('bInterfaceNumber'), false)
+  // An unsafe group name falls back to plugdev instead of injecting rule syntax.
+  assert.match(buildUdevRuleLines([logitech], { group: 'x"y' })[1], /GROUP="plugdev"/)
+
+  const script = buildUdevInstallScript([logitech])
+  assert.match(script, /sudo tee \/etc\/udev\/rules\.d\/70-dsh-aura\.rules/)
+  assert.match(script, /udevadm control --reload-rules/)
+  assert.equal(script.match(/udevadm trigger --subsystem-match=hidraw --action=change/g).length, 2)
+  assert.match(script, /udevadm settle/)
+  assert.match(script, /ls -l \/dev\/hidraw\*/)
+  assert.equal(buildUdevInstallScript([]), '')
+})
+
+test('Linux udev hint is built only for permission-blocked Linux snapshots', () => {
+  const blocked = {
+    lastErrorCode: 'permission-denied',
+    permissionBlocked: [{ descriptor: { vendorId: 0x046d, productId: 0xc35b, interfaceNumber: 2 } }],
+  }
+  const hint = buildLinuxUdevHint(blocked, 'linux')
+  assert.ok(hint)
+  assert.match(hint.command, /sudo tee \/etc\/udev\/rules\.d\/70-dsh-aura\.rules/)
+  assert.match(hint.command, /046d/)
+  assert.equal(buildLinuxUdevHint(blocked, 'darwin'), null)
+  assert.equal(buildLinuxUdevHint({ ...blocked, lastErrorCode: 'hid-error' }, 'linux'), null)
+  assert.equal(buildLinuxUdevHint({ ...blocked, permissionBlocked: [] }, 'linux'), null)
+  assert.equal(buildLinuxUdevHint(null, 'linux'), null)
+})
+
+test('permission-denied classification matches hidraw and macOS-style messages', () => {
+  assert.equal(isPermissionDeniedError(new Error("Failed to open a device with path '/dev/hidraw4': Permission denied")), true)
+  assert.equal(isPermissionDeniedError(new Error('EACCES: permission denied, open /dev/hidraw4')), true)
+  assert.equal(isPermissionDeniedError(new Error('Operation not permitted')), true)
+  assert.equal(isPermissionDeniedError(new Error('device already open')), false)
+  assert.equal(isPermissionDeniedError(new Error('MelGeek wireless ACK timeout for command 0x85')), false)
+  assert.equal(isPermissionDeniedError(null), false)
 })
 
 test('MelGeek 0x0F packet framing, chunking (201 lamps -> 12 packets), and wireless ACK parser', () => {
@@ -675,6 +743,127 @@ test('AuraController owns hardware for a live program and releases when the endi
   }
 })
 
+test('prewarm owns the device before a flash preview even without an idle hold', async () => {
+  const registry = createDefaultDriverRegistry()
+  const desc = {
+    vendorId: 0x3854,
+    productId: 0x0303,
+    productName: 'MADE90 24-2.4G',
+    usagePage: 0xff60,
+    usage: 0x61,
+    interfaceNumber: 2,
+  }
+  const port = new MockHidPort(desc)
+  let opens = 0
+  const controller = new AuraController({
+    registry,
+    discoverPorts: async () => [{
+      key: 'mock:prewarm',
+      descriptor: desc,
+      open: async () => {
+        opens++
+        port.closed = false
+        return port
+      },
+    }],
+    scheduleInterval(fn, ms) {
+      const id = setInterval(fn, ms)
+      id.unref?.()
+      return () => clearInterval(id)
+    },
+  })
+
+  try {
+    await controller.configure({ enabled: true, zones: ['ambient'], brightness: 80, colorMode: 'state', motion: 'steady', idleHoldMs: 0 })
+    await controller.scanNow()
+    assert.equal(controller.snapshot().connected, false)
+    // The idle scan probes access once (open + close); prewarm then acquires.
+    assert.equal(opens, 1)
+
+    await controller.prewarm()
+    assert.equal(controller.snapshot().connected, true)
+    assert.equal(opens, 2)
+
+    // The preview now starts with a warm handle instead of acquiring during
+    // the (shorter than takeover) flash.
+    controller.preview('error', 400)
+    assert.equal(controller.snapshot().activeState.kind, 'error')
+    assert.equal(controller.snapshot().connected, true)
+
+    await new Promise(resolve => setTimeout(resolve, 700))
+    assert.equal(controller.snapshot().connected, false)
+    assert.equal(controller.snapshot().detected, true)
+  } finally {
+    await controller.dispose()
+  }
+})
+
+test('controller clears the flash option once the alert ends so the base can breathe', async () => {
+  const seen = []
+  const driver = {
+    id: 'probe-driver',
+    displayName: 'Probe',
+    verified: false,
+    filters: [],
+    capabilities: {
+      zones: ['ambient'],
+      defaultZones: ['ambient'],
+      color: true,
+      layout: 'area',
+      motions: ['steady', 'breath'],
+      flowStyles: [],
+      maxFps: 60,
+      keepAliveMs: null,
+    },
+    presentation: { defaultColorMode: 'state', defaultMotion: 'breath' },
+    match: () => true,
+    getLamps: () => [{ id: 0, zone: 'ambient', u: 0.5, v: 0.5 }],
+    async acquire() { return {} },
+    async render(_session, _buffer, options = {}) {
+      seen.push({ at: Date.now(), flash: options.flash ?? null, flashId: options.flashId ?? null })
+    },
+    async release() {},
+  }
+  const desc = {
+    vendorId: 0x1234,
+    productId: 0x5678,
+    productName: 'Probe',
+    usagePage: 0xff00,
+    usage: 0x01,
+    interfaceNumber: 0,
+  }
+  const controller = new AuraController({
+    registry: new DriverRegistry([driver]),
+    discoverPorts: async () => [{
+      key: 'mock:probe',
+      descriptor: desc,
+      open: async () => ({ info: desc, async close() {} }),
+    }],
+    scheduleInterval(fn, ms) {
+      const id = setInterval(fn, ms)
+      id.unref?.()
+      return () => clearInterval(id)
+    },
+  })
+
+  try {
+    await controller.configure({ enabled: true, zones: ['ambient'], colorMode: 'state', motion: 'breath' })
+    controller.preview('awaiting_human', 2000)
+    await new Promise(resolve => setTimeout(resolve, 900))
+
+    const alert = seen.find(entry => entry.flash === 'attention')
+    assert.ok(alert, 'attention flash reaches the driver')
+    assert.ok(alert.flashId !== null)
+    // After the alert the driver must see flash=null so a firmware-effect
+    // device can switch from the static alert colour back to amber breathing.
+    const afterAlert = seen.filter(entry => entry.at > alert.at + 500)
+    assert.ok(afterAlert.length > 0)
+    assert.ok(afterAlert.every(entry => entry.flash === null && entry.flashId === null))
+  } finally {
+    await controller.dispose()
+  }
+})
+
 test('controller releases a stale sink when the HID path changes after sleep', async () => {
   const desc = {
     vendorId: 0x3854,
@@ -1083,6 +1272,95 @@ test('release waits for an in-flight HID write instead of overlapping it', async
   }
 })
 
+test('permission denied is classified, keeps the device visible, and clears after the udev rule lands', async () => {
+  const desc = {
+    vendorId: 0x046d,
+    productId: 0xc35b,
+    productName: 'PRO X RAPID',
+    usagePage: 0xff00,
+    usage: 0x01,
+    interfaceNumber: 2,
+  }
+  const state = { deny: true }
+  const driver = {
+    id: 'permission-probe',
+    displayName: 'Permission probe',
+    filters: [],
+    capabilities: { zones: ['ambient'], color: true, layout: 'area', motions: ['steady'], maxFps: 60, keepAliveMs: null },
+    presentation: null,
+    match: () => true,
+    getLamps: () => [{ id: 0, u: 0.5, v: 0.5 }],
+    async acquire() { return {} },
+    async render() {},
+    async release() {},
+  }
+  const controller = new AuraController({
+    registry: new DriverRegistry([driver]),
+    discoverPorts: async () => [{
+      key: 'mock:permission',
+      descriptor: desc,
+      open: async () => {
+        if (state.deny) throw new Error("Failed to open a device with path '/dev/hidraw4': Permission denied")
+        return { info: desc, async close() {} }
+      },
+    }],
+    scheduleInterval(fn, ms) {
+      const id = setInterval(fn, ms)
+      id.unref?.()
+      return () => clearInterval(id)
+    },
+  })
+  try {
+    await controller.configure({ enabled: true, zones: ['ambient'], colorMode: 'state', motion: 'steady', idleHoldMs: 0 })
+
+    // Startup/idle scan probes access, so a permission failure surfaces before
+    // the first takeover attempt instead of looking like a healthy idle device.
+    await controller.scanNow()
+    await new Promise(resolve => setTimeout(resolve, 40))
+    const idleBlocked = controller.snapshot()
+    assert.equal(idleBlocked.connected, false)
+    assert.equal(idleBlocked.detected, true)
+    assert.equal(idleBlocked.lastErrorCode, 'permission-denied')
+    assert.equal(idleBlocked.permissionBlocked.length, 1)
+
+    controller.setProgram(makeProgram({ base: 'blue' }))
+    await new Promise(resolve => setTimeout(resolve, 80))
+
+    const blocked = controller.snapshot()
+    assert.equal(blocked.connected, false)
+    assert.equal(blocked.detected, true)
+    assert.equal(blocked.lastErrorCode, 'permission-denied')
+    assert.match(blocked.lastError, /permission denied/i)
+    assert.equal(blocked.permissionBlocked.length, 1)
+    assert.equal(blocked.permissionBlocked[0].descriptor.vendorId, 0x046d)
+    assert.equal(blocked.permissionBlocked[0].descriptor.productId, 0xc35b)
+    assert.equal(blocked.permissionBlocked[0].descriptor.interfaceNumber, 2)
+    // The Host turns exactly this payload into the Settings udev hint.
+    assert.match(buildUdevRuleLines(blocked.permissionBlocked.map(entry => entry.descriptor))[0], /046d/)
+
+    state.deny = false
+    // Idle program: no takeover attempt, but an explicit rescan must still
+    // probe the blocked node and clear the hint once access is fixed.
+    controller.setProgram(createProgram(Date.now()))
+    await controller.scanNow()
+    await new Promise(resolve => setTimeout(resolve, 60))
+    const probed = controller.snapshot()
+    assert.equal(probed.connected, false)
+    assert.equal(probed.lastErrorCode, null)
+    assert.equal(probed.permissionBlocked.length, 0)
+
+    // A live program then acquires as usual.
+    controller.setProgram(makeProgram({ base: 'blue' }))
+    await new Promise(resolve => setTimeout(resolve, 80))
+    const healed = controller.snapshot()
+    assert.equal(healed.connected, true)
+    assert.equal(healed.lastErrorCode, null)
+    assert.equal(healed.permissionBlocked.length, 0)
+  } finally {
+    await controller.dispose()
+  }
+})
+
 function createHostMock(entryId, editor, cleanups) {
   const refs = { route: null, tool: null }
   const handlers = new Map()
@@ -1169,6 +1447,19 @@ test('Host plugin registers route + aura_control tool, normalizes mode config, a
   assert.ok(getJson.drivers.find(d => d.id === 'melgeek-made90').capabilities.motions.includes('flow'))
   assert.equal(getJson.persist.dirty, false)
   assert.equal(getJson.persist.error, null)
+
+  // aura_control status render must surface the Linux udev hint instead of
+  // leaving the failure as a bare "Permission denied".
+  const rendered = refs.tool.output.render({}, {
+    ok: true,
+    activeTransport: 'host',
+    host: {
+      devices: [],
+      lastErrorCode: 'permission-denied',
+      udev: { command: 'sudo tee /etc/udev/rules.d/70-dsh-aura.rules >/dev/null <<\'EOF\'' },
+    },
+  })
+  assert.match(rendered[0].text, /permission denied: install the udev rule/)
 
   const cfgRes = await refs.tool.execute({ action: 'configure', colorMode: 'state', motion: 'flow', blinkScale: 1.5 })
   assert.equal(cfgRes.config.colorMode, 'state')
@@ -1354,6 +1645,875 @@ test('Host persistence does not lose a newer immediate edit while a write is in 
   assert.equal(status.persist.dirty, false)
 
   for (const cleanup of cleanups) await cleanup()
+})
+
+class MockHidppPort {
+  constructor({ control = 0x03, events = 0x05, profileMode = 0x03, activeProfile = 0x01, directory = null } = {}) {
+    this.control = control
+    this.events = events
+    this.profileMode = profileMode
+    this.activeProfile = activeProfile
+    this.configureCalls = []
+    this.effectWrites = []
+    this.writes = []
+    this.inbox = []
+    this.closed = false
+    // G PRO X TKL RAPID user directory: 3 lighting profiles + mode status +
+    // analog keys, 56 bytes, as read from hardware.
+    this.directory = directory ? new Uint8Array(directory) : new Uint8Array([
+      0x30, 0x5c, 0xb9, 0xbd, 0x05,
+      0x01, 0x81, 0x01, 0x40, 0x6d, 0x01, 0x01, 0x44, 0x60, 0x08,
+      0x02, 0x81, 0x01, 0x40, 0x6d, 0x01, 0x01, 0x44, 0x60, 0x09,
+      0x03, 0x81, 0x01, 0x40, 0x6d, 0x01, 0x01, 0x44, 0x60, 0x0a,
+      0x05, 0x1b, 0x05, 0x40, 0x0d, 0x17, 0x44, 0x10, 0x66, 0x0d,
+      0x06, 0x1b, 0x08, 0x00, 0xce, 0xd5, 0x96, 0x19, 0xfc, 0x0e,
+      0xff,
+    ])
+  }
+
+  enqueue(featureIndex, functionId, swId, params) {
+    const report = new Uint8Array(4 + params.length)
+    report[0] = 0x11
+    report[1] = 0xff
+    report[2] = featureIndex
+    report[3] = ((functionId & 0x0f) << 4) | (swId & 0x0f)
+    report.set(params, 4)
+    this.inbox.push(report)
+  }
+
+  async writeOutput(reportId, payload) {
+    const p = new Uint8Array(payload)
+    this.writes.push({ reportId, payload: p })
+    const feature = p[1]
+    const fn = p[2] >> 4
+    const swId = p[2] & 0x0f
+    const params = p.subarray(3)
+
+    if (feature === 0x00 && fn === 0x00) {
+      const id = (params[0] << 8) | params[1]
+      const index = id === 0x8071 ? 6 : id === 0x8101 ? 12 : 0
+      this.enqueue(0x00, 0x00, swId, [index, 0, id === 0x8071 ? 4 : 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+      return
+    }
+    if (feature === 0x06 && fn === 0x05) {
+      if (params[0] === 0x00) {
+        this.enqueue(0x06, 0x05, swId, [0, this.control, this.events, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+      } else {
+        this.control = params[1]
+        this.events = params[2]
+        this.enqueue(0x06, 0x05, swId, [1, this.control, this.events, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+      }
+      return
+    }
+    if (feature === 0x06 && fn === 0x08) {
+      this.enqueue(0x06, 0x08, swId, [1, params[1] ?? 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+      return
+    }
+    if (feature === 0x06 && fn === 0x00) {
+      if (params[0] === 0x00 && params[1] === 0xff) {
+        this.enqueue(0x06, 0x00, swId, [0, 0, 0, 1, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+      } else {
+        const effectIndex = params[1]
+        const effectId = effectIndex === 0x01 ? 0x0001 : effectIndex === 0x00 ? 0x0000 : 0x000a
+        this.enqueue(0x06, 0x00, swId, [0, effectIndex, (effectId >> 8) & 0xff, effectId & 0xff, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+      }
+      return
+    }
+    if (feature === 0x06 && fn === 0x01) {
+      this.effectWrites.push(Array.from(params))
+      this.enqueue(0x06, 0x01, swId, [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+      return
+    }
+    if (feature === 0x0c && fn === 0x06) {
+      if (params[0] === 0x00) {
+        this.enqueue(0x0c, 0x06, swId, [this.profileMode, 0x00, this.activeProfile, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+      } else {
+        this.profileMode = params[0]
+        this.enqueue(0x0c, 0x06, swId, [1, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+      }
+      return
+    }
+    if (feature === 0x0c && fn === 0x08) {
+      // fn8 Load: acknowledge; the directory bytes are served by fnC below.
+      this.enqueue(0x0c, 0x08, swId, [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+      return
+    }
+    if (feature === 0x0c && fn === 0x0c) {
+      const offset = (params[0] << 8) | params[1]
+      const chunk = new Uint8Array(16)
+      for (let i = 0; i < 16; i++) chunk[i] = this.directory[offset + i] ?? 0
+      this.enqueue(0x0c, 0x0c, swId, Array.from(chunk))
+      return
+    }
+    if (feature === 0x0c && fn === 0x09) {
+      this.configureCalls.push(Array.from(params))
+      this.enqueue(0x0c, 0x09, swId, [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+      return
+    }
+    this.enqueue(feature, fn, swId, [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+  }
+
+  async readInput(timeoutMs = 0) {
+    if (this.inbox.length > 0) return this.inbox.shift()
+    await new Promise(resolve => setTimeout(resolve, Math.min(Math.max(timeoutMs, 1), 20)))
+    return this.inbox.shift() ?? null
+  }
+
+  async close() {
+    this.closed = true
+  }
+}
+
+test('Logitech PRO X TKL RAPID returns to firmware mode and restores the G HUB claim', async () => {
+  const descriptor = {
+    vendorId: 0x046d,
+    productId: 0xc35b,
+    productName: 'PRO X RAPID',
+    usagePage: 0xff00,
+    usage: 0x01,
+    interfaceNumber: 2,
+  }
+  const registry = createDefaultDriverRegistry()
+  const driver = registry.resolveDriver(descriptor)
+  assert.ok(driver)
+  assert.equal(driver.id, 'logitech-hidpp')
+  assert.equal(driver.capabilities.layout, 'area')
+  assert.deepEqual(driver.capabilities.motions, ['steady', 'breath'])
+  assert.equal(driver.capabilities.flowStyles.length, 0)
+  // The same HID interface is listed once as usage 1 and once as usage 2;
+  // only the vendor HID++ collection (usage 1) may match.
+  assert.equal(registry.resolveDriver({ ...descriptor, usage: 2 }), undefined)
+
+  const port = new MockHidppPort()
+  const session = await driver.acquire(port, new Set(['ambient']))
+  assert.ok(session)
+  assert.equal(port.control, 0x03)
+  assert.equal(port.events, 0x05)
+
+  assert.equal(driver.getLamps(new Set(['ambient'])).length, 90)
+
+  await driver.render(session, new Uint8Array([255, 255, 255]), {
+    motion: 'breath',
+    brightness: 100,
+    scales: { breathScale: 1 },
+  })
+  const breathWrites = port.effectWrites.filter(e => e[1] === 2)
+  assert.equal(breathWrites.length, 1)
+  assert.deepEqual(
+    breathWrites[0].slice(0, 13),
+    [0, 2, 255, 255, 255, 0x0b, 0xb8, 1, 100, 0, 0, 0, 1],
+  )
+
+  await driver.render(session, new Uint8Array([255, 255, 255]), {
+    motion: 'breath',
+    brightness: 100,
+    scales: { breathScale: 1 },
+  })
+  assert.equal(port.effectWrites.filter(e => e[1] === 2).length, 1)
+
+  await driver.render(session, new Uint8Array([255, 255, 255]), {
+    motion: 'steady',
+    brightness: 100,
+  })
+  const steady = port.effectWrites.filter(e => e[1] === 1).pop()
+  assert.deepEqual(steady.slice(0, 6), [0, 1, 255, 255, 255, 0x02])
+
+  const completedBefore = port.effectWrites.length
+  await driver.render(session, new Uint8Array([0, 255, 0]), {
+    motion: 'breath',
+    brightness: 100,
+    scales: { breathScale: 1 },
+    preview: true,
+    flash: 'complete',
+  })
+  assert.equal(port.effectWrites.length, completedBefore + 1)
+  const completed = port.effectWrites.filter(e => e[1] === 2).pop()
+  assert.deepEqual(completed.slice(0, 5), [0, 2, 0, 255, 0])
+
+  session.breathingSetAt = Date.now() - 100
+  session.breathingPeriod = 1000
+  const beforeTrough = port.effectWrites.length
+  await driver.render(session, new Uint8Array([0, 0, 255]), {
+    motion: 'breath',
+    brightness: 100,
+    scales: { breathScale: 1 },
+    preview: true,
+  })
+  assert.equal(port.effectWrites.length, beforeTrough)
+  session.breathingSetAt = Date.now() - 950
+  await driver.render(session, new Uint8Array([0, 0, 255]), {
+    motion: 'breath',
+    brightness: 100,
+    scales: { breathScale: 1 },
+    preview: true,
+  })
+  assert.equal(port.effectWrites.length, beforeTrough + 1)
+
+  await driver.release(session)
+  assert.equal(port.closed, true)
+
+  const swWrites = port.writes.filter(w => w.payload[1] === 0x06 && (w.payload[2] >> 4) === 0x05 && w.payload[3] === 0x01)
+  assert.ok(swWrites.some(w => w.payload[4] === 0 && w.payload[5] === 0))
+  const restore = swWrites[swWrites.length - 1]
+  assert.equal(restore.payload[4], 0x03)
+  assert.equal(restore.payload[5], 0x05)
+
+  const modeWrites = port.writes.filter(w => w.payload[1] === 0x0c && (w.payload[2] >> 4) === 0x06)
+  assert.ok(modeWrites.some(w => w.payload[3] === 0x05))
+  assert.ok(modeWrites.some(w => w.payload[3] === 0x03))
+
+  // fn9 Configure reactivates the stored profile and reloads its lighting.
+  assert.equal(port.configureCalls.length, 1)
+  assert.deepEqual(
+    port.configureCalls[0].slice(0, 11),
+    [0x81, 0x01, 0x01, 0x00, 0x01, 0x00, 0x6d, 0x01, 0x01, 0x44, 0x60],
+  )
+
+  const black = port.writes.filter(w => w.payload[1] === 0x06 && (w.payload[2] >> 4) === 0x01).pop()
+  assert.equal(black.payload[5], 0)
+  assert.equal(black.payload[6], 0)
+  assert.equal(black.payload[7], 0)
+})
+
+test('Logitech driver flushes a pending preview colour before release', async () => {
+  const descriptor = {
+    vendorId: 0x046d,
+    productId: 0xc35b,
+    productName: 'PRO X RAPID',
+    usagePage: 0xff00,
+    usage: 0x01,
+    interfaceNumber: 2,
+  }
+  const driver = createDefaultDriverRegistry().resolveDriver(descriptor)
+  assert.ok(driver)
+  const port = new MockHidppPort()
+  const session = await driver.acquire(port, new Set(['ambient']))
+  assert.ok(session)
+
+  const opts = { motion: 'breath', brightness: 100, scales: { breathScale: 1 }, preview: true }
+  await driver.render(session, new Uint8Array([255, 0, 0]), opts)
+  const beforePending = port.effectWrites.length
+
+  // Force the next preview colour to be held until the trough, then release
+  // before that trough: the release path must flush the pending colour first.
+  session.breathingSetAt = Date.now() - 100
+  session.breathingPeriod = 1000
+  await driver.render(session, new Uint8Array([0, 0, 255]), opts)
+  assert.equal(port.effectWrites.length, beforePending)
+
+  await driver.release(session)
+  assert.equal(port.closed, true)
+  const flushed = port.effectWrites.filter(e => e[1] === 2 && e[2] === 0 && e[3] === 0 && e[4] === 255)
+  assert.equal(flushed.length, 1)
+  const tail = port.effectWrites.slice(-2)
+  assert.deepEqual(tail[0].slice(0, 5), [0, 2, 0, 0, 255])
+  assert.deepEqual(tail[1].slice(0, 3), [0, 1, 0])
+})
+
+test('Logitech driver returns to onboard firmware mode when no vendor claim exists', async () => {
+  const descriptor = {
+    vendorId: 0x046d,
+    productId: 0xc35b,
+    productName: 'PRO X RAPID',
+    usagePage: 0xff00,
+    usage: 0x01,
+    interfaceNumber: 2,
+  }
+  const driver = createDefaultDriverRegistry().resolveDriver(descriptor)
+  const port = new MockHidppPort({ control: 0, events: 0 })
+  const session = await driver.acquire(port, new Set(['ambient']))
+  assert.equal(port.control, 0x03)
+  await driver.release(session)
+
+  const swWrites = port.writes.filter(w => w.payload[1] === 0x06 && (w.payload[2] >> 4) === 0x05 && w.payload[3] === 0x01)
+  assert.ok(swWrites.some(w => w.payload[4] === 0 && w.payload[5] === 0))
+  const modeWrites = port.writes.filter(w => w.payload[1] === 0x0c && (w.payload[2] >> 4) === 0x06)
+  assert.ok(modeWrites.some(w => w.payload[3] === 0x03))
+  assert.equal(port.configureCalls.length, 1)
+})
+
+test('Logitech driver skips takeover when the host lighting layer is active', async () => {
+  const descriptor = {
+    vendorId: 0x046d,
+    productId: 0xc35b,
+    productName: 'PRO X RAPID',
+    usagePage: 0xff00,
+    usage: 0x01,
+    interfaceNumber: 2,
+  }
+  const driver = createDefaultDriverRegistry().resolveDriver(descriptor)
+  const port = new MockHidppPort({ profileMode: 0 })
+  const result = await driver.acquire(port, new Set(['ambient']))
+  assert.equal(result.skipped, true)
+  assert.equal(result.reason, 'host-layer-active')
+
+  const claimWrites = port.writes.filter(w => w.payload[1] === 0x06 && (w.payload[2] >> 4) === 0x05 && w.payload[3] === 0x01)
+  assert.equal(claimWrites.length, 0)
+  const hostModeWrites = port.writes.filter(w => w.payload[1] === 0x0c && (w.payload[2] >> 4) === 0x06 && w.payload[3] !== 0)
+  assert.equal(hostModeWrites.length, 0)
+  assert.equal(port.configureCalls.length, 0)
+})
+
+test('Logitech driver skips a corrupt onboard profile directory', async () => {
+  const descriptor = {
+    vendorId: 0x046d,
+    productId: 0xc35b,
+    productName: 'PRO X RAPID',
+    usagePage: 0xff00,
+    usage: 0x01,
+    interfaceNumber: 2,
+  }
+  const driver = createDefaultDriverRegistry().resolveDriver(descriptor)
+  const port = new MockHidppPort()
+  port.directory[0] ^= 0xff
+  const result = await driver.acquire(port, new Set(['ambient']))
+  assert.equal(result.skipped, true)
+  assert.equal(result.reason, 'profile-unreadable')
+
+  const claimWrites = port.writes.filter(w => w.payload[1] === 0x06 && (w.payload[2] >> 4) === 0x05 && w.payload[3] === 0x01)
+  assert.equal(claimWrites.length, 0)
+})
+
+test('Logitech driver adapts to a shorter user directory', async () => {
+  const descriptor = {
+    vendorId: 0x046d,
+    productId: 0xc35b,
+    productName: 'PRO X RAPID',
+    usagePage: 0xff00,
+    usage: 0x01,
+    interfaceNumber: 2,
+  }
+  const driver = createDefaultDriverRegistry().resolveDriver(descriptor)
+  const base = new MockHidppPort().directory
+  const dir = new Uint8Array(46)
+  dir.set(base.subarray(0, 45))
+  dir[4] = 4
+  dir[45] = 0xff
+  const crc = nodeCrc32(dir.subarray(4)) >>> 0
+  dir[0] = (crc >>> 24) & 0xff
+  dir[1] = (crc >>> 16) & 0xff
+  dir[2] = (crc >>> 8) & 0xff
+  dir[3] = crc & 0xff
+
+  const port = new MockHidppPort({ directory: dir })
+  const session = await driver.acquire(port, new Set(['ambient']))
+  assert.ok(session)
+  assert.equal(session.vendorProfile.id, 1)
+  await driver.release(session)
+  assert.equal(port.configureCalls.length, 1)
+})
+
+test('Logitech driver maps an active profile location to its logical id', async () => {
+  const descriptor = {
+    vendorId: 0x046d,
+    productId: 0xc35b,
+    productName: 'PRO X RAPID',
+    usagePage: 0xff00,
+    usage: 0x01,
+    interfaceNumber: 2,
+  }
+  const driver = createDefaultDriverRegistry().resolveDriver(descriptor)
+  const port = new MockHidppPort({ activeProfile: 8 })
+  const session = await driver.acquire(port, new Set(['ambient']))
+  assert.ok(session)
+  assert.equal(session.vendorProfile.id, 1)
+  await driver.release(session)
+  assert.deepEqual(
+    port.configureCalls[0].slice(0, 7),
+    [0x81, 0x01, 0x01, 0x00, 0x01, 0x00, 0x6d],
+  )
+})
+
+test('AuraController keeps a persistent host-layer hint', async () => {
+  const descriptor = {
+    vendorId: 0x046d,
+    productId: 0xc35b,
+    productName: 'PRO X RAPID',
+    usagePage: 0xff00,
+    usage: 0x01,
+    interfaceNumber: 2,
+  }
+  const port = new MockHidppPort()
+  const skipDriver = {
+    id: 'skip-driver',
+    displayName: 'Skip Driver',
+    verified: false,
+    filters: [],
+    capabilities: {
+      zones: ['ambient'],
+      defaultZones: ['ambient'],
+      color: true,
+      layout: 'point',
+      motions: ['steady'],
+      flowStyles: [],
+      maxFps: 10,
+      keepAliveMs: null,
+    },
+    match: () => true,
+    getLamps: () => [{ id: 0, zone: 'ambient', u: 0.5, v: 0.5 }],
+    async acquire() { return { skipped: true, reason: 'host-layer-active' } },
+    async render() {},
+    async release() {},
+  }
+  const controller = new AuraController({
+    registry: new DriverRegistry([skipDriver]),
+    discoverPorts: async () => [{
+      key: 'mock:skip',
+      descriptor,
+      open: async () => {
+        port.closed = false
+        return port
+      },
+    }],
+    scheduleInterval(fn, ms) {
+      const id = setInterval(fn, ms)
+      id.unref?.()
+      return () => clearInterval(id)
+    },
+  })
+
+  try {
+    await controller.configure({ enabled: true, zones: ['ambient'], brightness: 80, colorMode: 'state', motion: 'steady', idleHoldMs: 0 })
+    controller.setProgram(makeProgram({ base: 'blue' }))
+    await new Promise(resolve => setTimeout(resolve, 140))
+    const snap = controller.snapshot()
+    assert.equal(snap.connected, false)
+    assert.equal(snap.detected, true)
+    assert.equal(snap.vendorYielded, true)
+    assert.equal(snap.vendorYield.reason, 'host-layer-active')
+    assert.equal(snap.vendorYield.displayName, 'Skip Driver')
+    assert.equal(port.closed, true)
+  } finally {
+    await controller.dispose()
+  }
+})
+
+class FakeHidHandle {
+  constructor() {
+    this.writes = []
+    this.features = []
+    this.queue = []
+    this.closed = false
+  }
+
+  pushReport(bytes) {
+    this.queue.push(Buffer.from(bytes))
+  }
+
+  async write(buf) {
+    this.writes.push(Buffer.from(buf))
+    return buf.length
+  }
+
+  async sendFeatureReport(buf) {
+    this.features.push(Buffer.from(buf))
+    return buf.length
+  }
+
+  async read(timeoutMs = 0) {
+    if (this.queue.length > 0) return this.queue.shift()
+    await new Promise(resolve => setTimeout(resolve, Math.min(Math.max(timeoutMs, 1), 10)))
+    return this.queue.shift()
+  }
+
+  async close() {
+    this.closed = true
+  }
+}
+
+function logitechCollections() {
+  return [
+    { vendorId: 0x046d, productId: 0xc35b, product: 'PRO X RAPID', path: 'win-short', serialNumber: 'EB9BBF27', usagePage: 0xff00, usage: 0x01, interface: 2 },
+    { vendorId: 0x046d, productId: 0xc35b, product: 'PRO X RAPID', path: 'win-long', serialNumber: 'EB9BBF27', usagePage: 0xff00, usage: 0x02, interface: 2 },
+    { vendorId: 0x046d, productId: 0xc35b, product: 'PRO X RAPID', path: 'win-kbd', serialNumber: 'EB9BBF27', usagePage: 0x0001, usage: 0x06, interface: 0 },
+  ]
+}
+
+test('node-hid port planning groups the Windows HID++ short/long collections', () => {
+  const plans = planNodeHidPorts([
+    ...logitechCollections(),
+    { vendorId: 0x3854, productId: 0x0303, product: 'MADE90', path: 'made90', usagePage: 0xff60, usage: 0x61, interface: 0 },
+  ])
+  assert.equal(plans.length, 3)
+
+  const keyboard = plans.find(plan => plan.descriptor.vendorId === 0x046d)
+  assert.ok(keyboard)
+  // The short collection is the driver-facing descriptor, so registry matching
+  // is unchanged; both collections ride on the same port.
+  assert.equal(keyboard.key, 'node-hid:win-short')
+  assert.equal(keyboard.descriptor.usagePage, 0xff00)
+  assert.equal(keyboard.descriptor.usage, 0x01)
+  assert.deepEqual(keyboard.collections, [
+    { path: 'win-short', usage: 0x01 },
+    { path: 'win-long', usage: 0x02 },
+  ])
+  assert.equal(createDefaultDriverRegistry().resolveDriver(keyboard.descriptor).id, 'logitech-hidpp')
+
+  const made90 = plans.find(plan => plan.descriptor.vendorId === 0x3854)
+  assert.deepEqual(made90.collections, [{ path: 'made90', usage: 0x61 }])
+
+  // macOS/Linux list the vendor interface once; one handle still serves both
+  // report ids, exactly like before.
+  const macos = planNodeHidPorts([{ ...logitechCollections()[0], path: 'mac-short' }])
+  assert.equal(macos.length, 1)
+  assert.deepEqual(macos[0].collections, [{ path: 'mac-short', usage: 0x01 }])
+  const linux = planNodeHidPorts([
+    { vendorId: 0x046d, productId: 0xc35b, product: 'PRO X RAPID', path: '/dev/hidraw2', usagePage: 0, usage: 0, interface: 2 },
+  ])
+  assert.equal(linux.length, 1)
+  assert.equal(linux[0].key, 'node-hid:/dev/hidraw2')
+  assert.equal(linux[0].descriptor.interfaceNumber, 2)
+})
+
+test('node-hid port planning keeps serial-less identical keyboards apart', () => {
+  const guid = '{4d1e55b2-f16f-11cf-88cb-001111000030}'
+  const collection = (instance, col, usage) => ({
+    vendorId: 0x046d,
+    productId: 0xc35b,
+    product: 'PRO X RAPID',
+    path: `HID#VID_046D&PID_C35B&MI_02&Col${col}#${instance}#${guid}`,
+    serialNumber: '',
+    usagePage: 0xff00,
+    usage,
+    interface: 2,
+  })
+  const plans = planNodeHidPorts([
+    collection('7&26a13fe&0&0000', '01', 0x01),
+    collection('7&26a13fe&0&0001', '02', 0x02),
+    collection('8&11aa22bb&0&0000', '01', 0x01),
+    collection('8&11aa22bb&0&0001', '02', 0x02),
+  ])
+  assert.equal(plans.length, 2)
+  assert.notEqual(plans[0].key, plans[1].key)
+  for (const plan of plans) {
+    assert.equal(plan.descriptor.usage, 0x01)
+    assert.equal(plan.collections.length, 2)
+  }
+})
+
+test('node-hid port routes short/long writes and merges replies from both collections', async () => {
+  const short = new FakeHidHandle()
+  const long = new FakeHidHandle()
+  const descriptor = {
+    vendorId: 0x046d,
+    productId: 0xc35b,
+    productName: 'PRO X RAPID',
+    usagePage: 0xff00,
+    usage: 0x01,
+    interfaceNumber: 2,
+  }
+  const port = new NodeHidPort([
+    { handle: short, usage: 0x01, path: 'win-short' },
+    { handle: long, usage: 0x02, path: 'win-long' },
+  ], descriptor)
+
+  await port.writeOutput(0x10, new Uint8Array([0xff, 0x00, 0x00, 0x80, 0x71, 0x00]))
+  assert.equal(short.writes.length, 1)
+  assert.equal(long.writes.length, 0)
+  assert.equal(short.writes[0][0], 0x10)
+  assert.equal(short.writes[0].length, 7)
+
+  await port.writeOutput(0x11, new Uint8Array(19))
+  assert.equal(long.writes.length, 1)
+  assert.equal(long.writes[0][0], 0x11)
+  assert.equal(long.writes[0].length, 20)
+
+  // Windows answers a short request on the long collection; a single-handle
+  // read on the short collection would miss it.
+  long.pushReport([0x11, 0xff, 0x00, 0x01, 0x06, 0x00, 0x04, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+  const report = await port.readInput(200)
+  assert.ok(report)
+  assert.deepEqual(Array.from(report.slice(0, 5)), [0x11, 0xff, 0x00, 0x01, 0x06])
+
+  await port.close()
+  assert.equal(short.closed, true)
+  assert.equal(long.closed, true)
+
+  // A single-collection port keeps writing every report id to its only handle.
+  const single = new FakeHidHandle()
+  const macPort = new NodeHidPort([{ handle: single, usage: 0x01, path: 'mac' }], descriptor)
+  await macPort.writeOutput(0x11, new Uint8Array(19))
+  assert.equal(single.writes.length, 1)
+  await macPort.close()
+
+  // A read failure (unplug, sleep/wake) surfaces instead of looking like a
+  // silent "no reply" timeout.
+  const broken = new FakeHidHandle()
+  broken.read = async () => { throw new Error('device unplugged') }
+  const brokenPort = new NodeHidPort([{ handle: broken, usage: 0x01, path: 'gone' }], descriptor)
+  await assert.rejects(() => brokenPort.readInput(200), /device unplugged/)
+  await brokenPort.close()
+})
+
+function fakeWebHidDevice(collections) {
+  const listeners = new Set()
+  return {
+    vendorId: 0x046d,
+    productId: 0xc35b,
+    productName: 'PRO X RAPID',
+    collections,
+    opened: false,
+    reports: [],
+    async open() { this.opened = true },
+    async close() { this.opened = false },
+    async sendReport(reportId, payload) {
+      this.reports.push({ reportId, payload: new Uint8Array(payload) })
+    },
+    async sendFeatureReport() {},
+    addEventListener(type, listener) { if (type === 'inputreport') listeners.add(listener) },
+    removeEventListener(type, listener) { if (type === 'inputreport') listeners.delete(listener) },
+    emitInput(bytes) {
+      for (const listener of listeners) listener({ data: new Uint8Array(bytes) })
+    },
+  }
+}
+
+test('WebHID port groups the Windows long-report device and routes by collection', async () => {
+  const shortDevice = fakeWebHidDevice([{ usagePage: 0xff00, usage: 0x01 }])
+  const longDevice = fakeWebHidDevice([{ usagePage: 0xff00, usage: 0x02 }])
+  const otherDevice = fakeWebHidDevice([{ usagePage: 0x0001, usage: 0x06 }])
+  const originalNavigator = Object.getOwnPropertyDescriptor(globalThis, 'navigator')
+  const originalWindow = Object.getOwnPropertyDescriptor(globalThis, 'window')
+  Object.defineProperty(globalThis, 'window', { value: { isSecureContext: true }, configurable: true, writable: true })
+  Object.defineProperty(globalThis, 'navigator', {
+    value: { hid: { getDevices: async () => [otherDevice, shortDevice, longDevice] } },
+    configurable: true,
+    writable: true,
+  })
+  try {
+    const ports = await discoverWebHidPorts(createDefaultDriverRegistry())
+    assert.equal(ports.length, 1)
+    assert.equal(ports[0].descriptor.usagePage, 0xff00)
+    assert.equal(ports[0].descriptor.usage, 0x01)
+
+    const port = await ports[0].open()
+    assert.equal(shortDevice.opened, true)
+    assert.equal(longDevice.opened, true)
+    assert.equal(otherDevice.opened, false)
+
+    await port.writeOutput(0x10, new Uint8Array([0xff, 0x00, 0x00, 0x80, 0x71, 0x00]))
+    await port.writeOutput(0x11, new Uint8Array(19))
+    assert.equal(shortDevice.reports.length, 1)
+    assert.equal(shortDevice.reports[0].reportId, 0x10)
+    assert.equal(longDevice.reports.length, 1)
+    assert.equal(longDevice.reports[0].reportId, 0x11)
+
+    longDevice.emitInput([0x11, 0xff, 0x00, 0x01, 0x06])
+    const report = await port.readInput(100)
+    assert.deepEqual(Array.from(report), [0x11, 0xff, 0x00, 0x01, 0x06])
+
+    await port.close()
+    assert.equal(shortDevice.opened, false)
+    assert.equal(longDevice.opened, false)
+  } finally {
+    if (originalNavigator) Object.defineProperty(globalThis, 'navigator', originalNavigator)
+    else delete globalThis.navigator
+    if (originalWindow) Object.defineProperty(globalThis, 'window', originalWindow)
+    else delete globalThis.window
+  }
+})
+
+test('WebHID port routes both report ids to one device that owns both collections', async () => {
+  const device = fakeWebHidDevice([
+    { usagePage: 0xff00, usage: 0x01 },
+    { usagePage: 0xff00, usage: 0x02 },
+  ])
+  const info = {
+    vendorId: 0x046d,
+    productId: 0xc35b,
+    productName: 'PRO X RAPID',
+    usagePage: 0xff00,
+    usage: 0x01,
+    interfaceNumber: -1,
+  }
+  const port = new WebHidPort(device, info)
+  await device.open()
+
+  // macOS-style single HIDDevice: both collections live on one device, so both
+  // report ids must go there.
+  await port.writeOutput(0x10, new Uint8Array([0xff, 0x00, 0x00, 0x80, 0x71, 0x00]))
+  await port.writeOutput(0x11, new Uint8Array(19))
+  assert.deepEqual(device.reports.map(report => report.reportId), [0x10, 0x11])
+
+  device.emitInput([0x11, 0xff, 0x00, 0x01])
+  const report = await port.readInput(100)
+  assert.deepEqual(Array.from(report), [0x11, 0xff, 0x00, 0x01])
+
+  await port.close()
+  assert.equal(device.opened, false)
+})
+
+test('Logitech driver paints error/attention flashes immediately despite breathing', async () => {
+  const descriptor = {
+    vendorId: 0x046d,
+    productId: 0xc35b,
+    productName: 'PRO X RAPID',
+    usagePage: 0xff00,
+    usage: 0x01,
+    interfaceNumber: 2,
+  }
+  const driver = createDefaultDriverRegistry().resolveDriver(descriptor)
+  assert.ok(driver)
+  const port = new MockHidppPort()
+  const session = await driver.acquire(port, new Set(['ambient']))
+  assert.ok(session)
+
+  await driver.render(session, new Uint8Array([0, 0, 255]), {
+    motion: 'breath',
+    brightness: 100,
+    scales: { breathScale: 1 },
+  })
+  const beforeFlash = port.effectWrites.length
+
+  // A real error flash lasts ~520ms; waiting for the 250ms stability debounce
+  // and a breathing trough would swallow it entirely.
+  const flashOptions = {
+    motion: 'breath',
+    brightness: 100,
+    scales: { breathScale: 1 },
+    flash: 'error',
+    flashId: 42,
+  }
+  await driver.render(session, new Uint8Array([255, 0, 0]), flashOptions)
+  assert.equal(port.effectWrites.length, beforeFlash + 1)
+  const flash = port.effectWrites[beforeFlash]
+  assert.equal(flash[1], 1)
+  assert.deepEqual(flash.slice(2, 6), [255, 0, 0, 0x02])
+
+  // Every frame of the same flash reuses the painted colour.
+  await driver.render(session, new Uint8Array([180, 0, 0]), flashOptions)
+  assert.equal(port.effectWrites.length, beforeFlash + 1)
+
+  // When the flash ends the breathing base comes straight back.
+  await driver.render(session, new Uint8Array([0, 0, 255]), {
+    motion: 'breath',
+    brightness: 100,
+    scales: { breathScale: 1 },
+  })
+  assert.equal(port.effectWrites.length, beforeFlash + 2)
+  assert.equal(port.effectWrites[beforeFlash + 1][1], 2)
+
+  // A second, distinct alert (attention) paints again.
+  await driver.render(session, new Uint8Array([255, 180, 0]), {
+    motion: 'breath',
+    brightness: 100,
+    scales: { breathScale: 1 },
+    flash: 'attention',
+    flashId: 43,
+  })
+  const attention = port.effectWrites[port.effectWrites.length - 1]
+  assert.equal(attention[1], 1)
+  assert.equal(attention[5], 0x02)
+
+  await driver.release(session)
+})
+
+test('Logitech driver keeps a colour stable while the PWM level wobbles its bucket', async () => {
+  const descriptor = {
+    vendorId: 0x046d,
+    productId: 0xc35b,
+    productName: 'PRO X RAPID',
+    usagePage: 0xff00,
+    usage: 0x01,
+    interfaceNumber: 2,
+  }
+  const driver = createDefaultDriverRegistry().resolveDriver(descriptor)
+  const port = new MockHidppPort()
+  const session = await driver.acquire(port, new Set(['ambient']))
+  const opts = { motion: 'breath', brightness: 75, scales: { breathScale: 1 } }
+
+  await driver.render(session, new Uint8Array([47, 123, 255]), opts)
+  assert.equal(port.effectWrites.length, 2)
+
+  // Purple normalises to (173, 88, 255).  A one-byte PWM rounding shift moves
+  // the green ratio to 87, which crosses the 16-step quantisation boundary
+  // (bucket 96 -> 80).  Over the real breathing sweep this flips every frame,
+  // so the old exact-key debounce never completed and the keyboard stayed blue.
+  await driver.render(session, new Uint8Array([168, 85, 247]), opts)
+  assert.equal(port.effectWrites.length, 2)
+  assert.equal(session.pendingKey, 'breath:176,96,255:3000:75')
+
+  // Pretend the colour has been stable for longer than the debounce and is at
+  // the trough; the next jittered frame must commit instead of restarting.
+  session.pendingSince = Date.now() - 400
+  session.breathingSetAt = Date.now() - session.breathingPeriod + 20
+  await driver.render(session, new Uint8Array([168, 84, 247]), opts)
+  assert.equal(port.effectWrites.length, 3)
+  assert.deepEqual(port.effectWrites[2].slice(2, 5), [176, 80, 255])
+
+  // A later wobble back into the other bucket is the same effect, so it must
+  // not rewrite 0x8071 (that would restart the firmware breathing every cycle).
+  await driver.render(session, new Uint8Array([168, 85, 247]), opts)
+  assert.equal(port.effectWrites.length, 3)
+  assert.equal(session.lastEffect, 'breath:176,96,255:3000:75')
+  assert.equal(session.pendingKey, null)
+
+  // A genuinely different state colour still resets the stability window.
+  await driver.render(session, new Uint8Array([44, 242, 140]), opts)
+  assert.equal(port.effectWrites.length, 3)
+  assert.equal(session.pendingKey, 'breath:48,255,144:3000:75')
+  assert.equal(session.pendingShape, 'breath:3000:75')
+
+  await driver.release(session)
+})
+
+test('WebHID program snapshots carry the Host preview flag to the driver', async () => {
+  const descriptor = {
+    vendorId: 0x046d,
+    productId: 0xc35b,
+    productName: 'PRO X RAPID',
+    usagePage: 0xff00,
+    usage: 0x01,
+    interfaceNumber: 2,
+  }
+  const registry = createDefaultDriverRegistry()
+  const run = async (preview) => {
+    const port = new MockHidppPort()
+    const controller = new AuraController({
+      registry,
+      discoverPorts: async () => [{ key: 'fake', descriptor, async open() { return port } }],
+      scheduleInterval: (fn, ms) => { const t = setInterval(fn, ms); return () => clearInterval(t) },
+    })
+    try {
+      await controller.configure({ enabled: true, zones: ['ambient'], brightness: 75, fps: 45, colorMode: 'auto', motion: 'auto' })
+      controller.setProgramFromSnapshot({ version: 3, base: 'purple', preview })
+      await new Promise(resolve => setTimeout(resolve, 300))
+      const breath = port.effectWrites.find(entry => entry[1] === 2)
+      assert.ok(breath, 'expected a breathing effect write')
+      return (breath[5] << 8) | breath[6]
+    } finally {
+      await controller.dispose()
+    }
+  }
+
+  // A WebHID controller only sees the Host's effective program; the preview
+  // flag makes the firmware driver use the short preview period and skip the
+  // colour-stability debounce, exactly like the local node-hid channel.
+  assert.equal(await run(true), 1500)
+  assert.equal(await run(false), 3000)
+})
+
+test('AuraController exposes the preview flag on the lighting snapshot', async () => {
+  const controller = new AuraController({
+    registry: createDefaultDriverRegistry(),
+    discoverPorts: async () => [],
+    scheduleInterval: (fn, ms) => { const t = setInterval(fn, ms); return () => clearInterval(t) },
+  })
+  try {
+    await controller.configure({ enabled: true })
+    controller.setProgram({ ...createProgram(Date.now()), base: 'blue', baseChangedAtMs: Date.now(), working: true })
+    assert.equal(controller.snapshot().lighting.preview, false)
+    controller.preview('orchestrating', 5000)
+    const during = controller.snapshot().lighting
+    assert.equal(during.base, 'purple')
+    assert.equal(during.preview, true)
+    assert.equal(programFromSnapshot(during, Date.now()).preview, true)
+    controller.clearPreview()
+    assert.equal(controller.snapshot().lighting.preview, false)
+    assert.equal(programFromSnapshot(controller.snapshot().lighting, Date.now()).preview, false)
+  } finally {
+    await controller.dispose()
+  }
 })
 
 let passed = 0

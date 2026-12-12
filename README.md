@@ -22,6 +22,7 @@
 - **可扩展硬件核心（`dsh-aura/core`）**：
   - 设备无关的 **2 × 3 灯效矩阵** —— `colorMode`（`single` / `state`）× `motion`（`steady` / `breath` / `flow`）。同一套语义程序可以渲染到 201 颗灯的矩阵灯箱、灯条或单灯 VIA 键盘。
   - 内置 **MelGeek MADE90** 驱动：2.4GHz 接收器（`0x3854:0x0303`）已通过硬件实测，可独立控制 **201 颗顶部氛围灯**，不影响按键背光。MADE90 有线模式走通用匹配，属于 best-effort。通用 **QMK / VIA** RGB Matrix 驱动覆盖其他键盘，但只做到协议层支持，未做硬件实测。
+  - 内置 **Logitech G PRO X TKL RAPID** 驱动（`0x046D:0xC35B`，HID++ 2.0）：整键盘固件常亮/呼吸状态灯（状态色 + 速度），macOS 与 Windows 均已通过真机 smoke；只在键盘板载模式接管，释放时用 fn9 恢复板载光效，host 灯光层被占用（G HUB 或其他进程）时会跳过并提示，不要求退出 G HUB。
   - 新设备只需声明 `color` / `motions` / `flowStyles` / 灯区、灯珠几何和呈现默认值，不需要写状态机。
 
 ---
@@ -30,14 +31,31 @@
 
 | 组件 | 支持 / 验证状态 |
 | :--- | :--- |
-| DSH | `>=0.2.2-rc.5 <0.3.0`；实测 `0.2.2-rc.5` |
+| DSH | `>=0.2.2-rc.1 <0.3.0`；硬件实测 `0.2.2-rc.5`；`0.2.2-rc.1` 已按插件用到的接口核对 |
 | Node（DSH Host） | `>=24.9.0`（DSH 自身要求） |
 | Node（仅 `dsh-aura/core`） | `>=20.10.0` |
-| 操作系统 | macOS：MADE90 2.4GHz 已实测。Linux：需要 `hidraw` + udev。Windows：node-hid 或 WebHID；HID 访问是独占的。 |
-| 浏览器 WebHID | 基于 Chromium 的 Chrome / Edge / Opera。Firefox 和 Safari 不提供 WebHID。 |
-| 硬件 | MADE90 2.4GHz：已验证。MADE90 有线：best-effort。QMK/VIA 通用驱动：协议层支持，未做硬件实测。 |
+| 操作系统 | macOS：MADE90 2.4GHz 与 Logitech G PRO X TKL RAPID 已实测。Windows：Logitech 的 Host（`node-hid`）通道已在 Windows 11 实测，HID++ short/long 集合会合并为同一个端口；MADE90 驱动在 Windows 上协议可用但未真机验证。Linux：需要 `hidraw` + udev 规则；Logitech 已在 Debian 13 的 Host（`node-hid`）通道实测。 |
+| 浏览器 WebHID | 基于 Chromium 的 Chrome / Edge / Opera。Firefox 和 Safari 不提供 WebHID。Windows 上浏览器会把 HID++ 的 short/long 集合列为两个设备，首次授权时请把两者都选中（该通道的 Windows 合并逻辑已实现，但未做浏览器真机验证；同型号键盘只支持一把）。 |
+| 硬件 | MADE90 2.4GHz：已验证。MADE90 有线：best-effort。Logitech G PRO X TKL RAPID：macOS 与 Windows 已验证（整键盘固件常亮/呼吸，G HUB 共存）；Debian 13 的 Linux Host（`node-hid`）已实测（需 udev 规则）。QMK/VIA 通用驱动：协议层支持，未做硬件实测。 |
 
 `dsh-aura` 仍处于 1.0 之前：配置和 `dsh-aura/core` API 可能在小版本之间变化。如果你把 core 嵌入自己的项目，建议锁定版本。
+
+---
+
+## Logitech G PRO X TKL RAPID 与 G HUB 共存
+
+G HUB 不需要退出。驱动以非独占方式打开厂商 HID 接口，G HUB 始终能看到键盘。它**只在键盘处于板载内存模式时接管**（`0x8101 fn6` 的 mode 非 0）；如果 host 灯光层已被占用（mode 0，G HUB 或另一个进程），驱动直接跳过，不碰 host lighting 层。接管时会记录当前板载 profile 的 id / length / crc，释放时先 `mode 3`，再用 **fn9 `Configure`** 重新激活该 profile，板载光效就会恢复。
+
+Windows 会把同一个厂商接口拆成两个顶层集合：short 报告（usage `0x01`）和 long 报告（usage `0x02`）。Host 端发现设备时会把它们合并成一个端口：`0x10` 短请求写到 short 集合，`0x11` 长请求写到 long 集合，读取时同时监听两个集合——因为固件总是用 long 包回复，短请求的回包只会在 long 集合上出现。macOS / Linux 只暴露一个集合，行为保持不变。
+
+- 已验证：macOS + G HUB 2026.8，以及 Windows 11 + `node-hid`，`0x046D:0xC35B`；板载模式接管 + fn9 恢复；host 灯光层被占用时跳过，并在设置页 / `aura_control status` 显示“Host 灯光层被占用：已跳过接管”的持久提示。
+- 状态灯由键盘固件的 Fixed / Breathing effect 渲染（`steady` / `breath`）；颜色随 dsh 状态切换，host 只在状态变化时写一次 `0x8071`，不做逐键 `0x8081` 流式刷新。
+- 错误 / 待确认告警在固件上表现为一次静态色闪烁（固件同一时刻只有一个 effect），驱动会跳过 250ms 稳定去抖和呼吸最暗点等待，立即上色并保持整个闪烁时长；预览前会先预热 HID 句柄，避免冷接管耗时超过闪烁本身。
+- 状态色变化会先量化并稳定 250ms，再等到当前呼吸的**最暗点**才写 effect，避免 preview 闪烁或亮处切换导致呼吸被重置。
+- 平台范围：macOS 与 Windows（Host `node-hid`）已验证；Windows 浏览器 WebHID 走同样的 short/long 集合合并，但尚未做浏览器真机验证，首次授权时需同时选中两个集合；Linux 已在 Debian 13 以 Host `node-hid` 实测（需 udev 规则），Linux 浏览器 WebHID 未做浏览器真机验证。
+- 不读 G HUB 私有配置；只读键盘自己的 user directory / profile 描述符。
+- 只写 volatile 效果，不写键盘板载 Flash / NV 配置。
+- 目前 dsh-aura 的状态色是**整键盘单色**（`steady` / `breath`）；逐键 `0x8081` 空间灯效计划在后续版本提供。
 
 ---
 
@@ -74,7 +92,7 @@
 
 ## 安装
 
-> **要求**：DSH `>=0.2.2-rc.5 <0.3.0`。DSH 自身要求 Node `>=24.9.0`；本包的 `engines.node` 下界是 `>=20.10.0`（第一个支持 JSON import attributes 的 Node 版本），因此独立的 `dsh-aura/core` 也可以嵌入 Node 20.10+ 项目。
+> **要求**：DSH `>=0.2.2-rc.1 <0.3.0`（下界取 `0.2.2-rc.1`：插件用到的 Host / Client 接口在该版本已齐备，`0.2.2-rc.5` 为硬件实测版本）。DSH 自身要求 Node `>=24.9.0`；本包的 `engines.node` 下界是 `>=20.10.0`（第一个支持 JSON import attributes 的 Node 版本），因此独立的 `dsh-aura/core` 也可以嵌入 Node 20.10+ 项目。
 
 ```bash
 # 从 npm 安装（0.2.5+）
@@ -113,25 +131,51 @@ dsh plugin --profile web add /absolute/path/to/dsh-aura
 
 ---
 
-## Linux `udev` 权限（本机 Linux Host / 浏览器）
+## Linux `udev` 权限（本机 Linux Host）
 
-在 Linux 上，给当前用户授予键盘 `hidraw` 节点的访问权限（`/etc/udev/rules.d/70-dsh-aura.rules`）：
+Linux 默认把 `/dev/hidraw*` 建成 `root:root 600`：插件能通过 libudev **枚举**到键盘，却打不开厂商接口。安装一次 udev 规则即可（`/etc/udev/rules.d/70-dsh-aura.rules`）：
 
 ```udev
+# Logitech G PRO X TKL RAPID (046d:c35b) — 只放行 HID++ 厂商接口 (USB iface 2)。
+# udev 的 ATTRS 是“粘性”的：一条规则里的 ATTRS 必须在同一 sysfs 层级解析。
+# idVendor/idProduct 在 USB 设备层，bInterfaceNumber 在接口层，所以拆成两条：
+# 第一条打标记，第二条用标记 + 接口号收紧权限。
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="046d", ATTRS{idProduct}=="c35b", ENV{DSH_AURA_DEV_046D_C35B}="1"
+SUBSYSTEM=="hidraw", ENV{DSH_AURA_DEV_046D_C35B}=="1", ATTRS{bInterfaceNumber}=="02", MODE="0660", GROUP="plugdev", TAG+="uaccess"
+
 # MelGeek 键盘和 2.4GHz 接收器
-SUBSYSTEM=="hidraw", ATTRS{idVendor}=="3854", MODE="0660", TAG+="uaccess"
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="3854", MODE="0660", GROUP="plugdev", TAG+="uaccess"
 
 # 其他 QMK/VIA 键盘：把 1234 换成 `lsusb` 看到的 vendor id
-SUBSYSTEM=="hidraw", ATTRS{idVendor}=="1234", MODE="0660", TAG+="uaccess"
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="1234", MODE="0660", GROUP="plugdev", TAG+="uaccess"
 ```
 
-重新加载规则：
+- 接口限定必须像上面那样**拆成两条规则**（`ENV{DSH_AURA_DEV_…}` 只是内部标记）。udev 的 `ATTRS` 搜索是“粘性”的：同一条规则里的所有 `ATTRS` 必须能在同一层级解析，`idVendor` 在 USB 设备层、`bInterfaceNumber` 在接口层，混在一条里永远不会匹配。
+- 这样键盘的按键输入接口保持 `root:root 600`，plugdev 组的其他进程拿不到按键流。
+- `GROUP="plugdev"` 适用于无头 / 纯 SSH 主机；没有 logind seat 时 `TAG+="uaccess"` 不生效。本地图形桌面登录的用户也可以只依赖 `uaccess`。
+- `plugdev` 是 Debian/Ubuntu 的惯例组；Fedora/openSUSE 等可能没有。若 `getent group plugdev` 为空，把规则里的 `GROUP="plugdev"` 换成你所在且存在的组（例如 `users`），或在本地图形会话下依赖 `uaccess`。
+- 当前用户必须在 `plugdev` 组里：`sudo usermod -aG plugdev $USER`（组变更需要重新登录）。
+
+也可以用仓库自带的小工具生成/安装：
 
 ```bash
-sudo udevadm control --reload-rules && sudo udevadm trigger
+npm run udev               # 只打印检测到的设备对应的规则，不做任何修改
+npm run udev -- --install  # 通过 sudo 写入并 reload udev
 ```
 
-`TAG+="uaccess"` 依赖本地 logind seat。对于无头或纯 SSH 主机，可以改用用户组（例如 `GROUP="plugdev"` 并把用户加入 `plugdev`）。
+当插件枚举到键盘但打不开时，**设置 → 氛围外设** 会显示同样的规则和「复制命令」按钮，`aura_control status` 与 `npm run doctor` 也会给出提示。手动安装后重新加载规则：
+
+```bash
+sudo udevadm control --reload-rules
+sudo udevadm trigger --subsystem-match=hidraw --action=change
+sudo udevadm settle --timeout=5
+# udevd 偶发用旧规则集处理新规则后的第一次 change 事件，再触发一次
+sudo udevadm trigger --subsystem-match=hidraw --action=change
+sudo udevadm settle --timeout=5
+ls -l /dev/hidraw*
+```
+
+如果 `ls` 仍显示 `root:root`，再执行一次最后两条 `udevadm` 命令；`npm run udev -- --install` 会自动重试并校验。
 
 当没有匹配平台的预编译二进制、需要从源码构建 `node-hid` 时，需要 libudev 头文件：Debian/Ubuntu 上是 `libudev-dev`，Fedora 上是 `systemd-devel`，openSUSE 上是 `libudev-devel`。
 
@@ -168,8 +212,8 @@ controller.setProgram(program)
 
 ## 排障
 
-- **macOS 或 Windows 上出现 `exclusive access` / `device already open`**：键盘可能处于休眠状态，另一个灯效软件（MelGeek Hive、OpenRGB 等）仍占用 Raw HID 集合，或休眠 / 唤醒后残留了旧句柄。插件在接管或写入失败时会先把键盘归还再关闭；当同一设备以新的 HID 路径重新枚举时，也会释放旧 sink。按一下键盘唤醒，关闭其他灯效软件，然后点击 **重新扫描**。Windows 上如果句柄仍被占用，重新插拔键盘或接收器。
-- **Linux：能检测到设备但无法打开**：检查上面的 udev 规则，并确认当前用户可以读取 `hidraw` 节点（`ls -l /dev/hidraw*`）。修改用户组后需要重新登录。
+- **macOS 或 Windows 上出现 `exclusive access` / `device already open`**：键盘可能处于休眠状态，另一个灯效软件（MelGeek Hive、OpenRGB 等）仍占用 Raw HID 集合，或休眠 / 唤醒后残留了旧句柄。插件在接管或写入失败时会先把键盘归还再关闭；当同一设备以新的 HID 路径重新枚举时，也会释放旧 sink。按一下键盘唤醒，关闭其他灯效软件，然后点击 **重新扫描**。Windows 的 HID 句柄通常可共享，但仍可能被独占打开的厂商软件挡住：关掉该软件后重新插拔键盘或接收器。
+- **Linux：能检测到设备但无法打开**：先用 `ls -l /dev/hidraw*` 看节点属组。此时 **设置 → 氛围外设** 会给出针对该设备的 udev 规则和复制按钮，执行后点 **重新扫描**；也可以运行 `npm run udev -- --install`。纯 SSH 会话没有 logind seat，`uaccess` 不生效，所以规则必须带 `GROUP="plugdev"`，且当前用户在 `plugdev` 组里（`sudo usermod -aG plugdev $USER` 后重新登录）。
 - **键盘休眠时没有效果**：Raw HID 写入无法可靠唤醒休眠中的键盘。先按键唤醒，再预览或重新扫描。
 - **`node-hid` 不可用**：插件仍会继续运行并回退到浏览器 WebHID；设置面板会显示当前使用的通道。
 - **浏览器不支持 WebHID**：Firefox 和 Safari 没有实现 WebHID。请使用 Chrome / Edge，或使用本机 Host 的 `node-hid` 通道。
@@ -180,7 +224,7 @@ controller.setProgram(program)
 
 | 命令 | 需要硬件 | 覆盖内容 |
 | :--- | :---: | :--- |
-| `npm test` | 否 | 32 个确定性测试套件：CRC / 0x0F / VIA 编解码、Mock HID 端口上的驱动生命周期、2×3 灯效矩阵、director 事件账本、controller 释放 / 重扫、插件路由 / 工具接线、配置持久化（排队 / 失败 / 重载恢复 / 并发写） |
+| `npm test` | 否 | 48 个确定性测试套件：CRC / 0x0F / VIA / HID++ 编解码、Mock HID 端口上的驱动生命周期、preview/trough/release flush、板载 profile 检测 / fn9 恢复、目录 CRC 校验与动态长度、profile id/location 匹配、Windows HID++ short/long 集合合并与路由、无 serial 的同型号键盘分组、WebHID 单设备双集合、短闪存告警（error/attention）即时静态色、告警结束后回到呼吸、预览预热、2×3 灯效矩阵、director 事件账本、controller 释放 / 重扫 / host 模式跳过与提示、插件路由 / 工具接线、配置持久化（排队 / 失败 / 重载恢复 / 并发写） |
 | `npm run simulate` | 否 | 交互式预览控制台：选择灯珠类型并实时编辑颜色模式 / 动态 / 亮度 / 节奏，每一帧都由真实的 `renderProgram()` 渲染；另外还有完整的 `AuraController` + 驱动回放，运行在内存 Raw HID 端口上 |
 | `npm run doctor` | 是 | 枚举匹配的 Raw HID 接口 |
 | `npm run smoke` | 是 | 真机五阶段氛围灯序列和干净交还 |

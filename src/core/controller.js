@@ -2,10 +2,12 @@
  * AuraController: owns Raw HID sinks, renders a LightingProgram per device
  * (colorMode x motion), and schedules steady vs animated frame rates.
  */
+import { isPermissionDeniedError } from './hid-access.js'
 import {
   BASE_CROSSFADE_MS,
   TONE_TO_STATE,
   createProgram,
+  flashDurationMs,
   programFromSnapshot,
   snapshotFromProgram,
   resolvePresentation,
@@ -20,6 +22,9 @@ import {
 } from './lighting.js'
 
 const RESCAN_COOLDOWN_MS = 2500
+/** When the vendor app owns the host lighting layer, back off instead of
+ *  reopening/reading the device on every tick. */
+const VENDOR_YIELD_COOLDOWN_MS = 10000
 const PREVIEW_MIN_MS = 500
 const PREVIEW_MAX_MS = 15000
 /** Keep the HID handle warm for a beat after the last activity so the next
@@ -94,6 +99,34 @@ function describeHidError(err, descriptor) {
   return raw
 }
 
+function formatUsbId(descriptor) {
+  const vendor = (descriptor?.vendorId ?? 0).toString(16).padStart(4, '0')
+  const product = (descriptor?.productId ?? 0).toString(16).padStart(4, '0')
+  return `${vendor}:${product}`
+}
+
+function describePermissionFailure(displayName, descriptor) {
+  return `${displayName} (${formatUsbId(descriptor)}) is present but this user `
+    + 'cannot open its HID node (permission denied). Rescan after granting access.'
+}
+
+/** Snapshot-friendly record of a supported device that could not be opened. */
+function blockedDeviceEntry({ candidate, driver }) {
+  const descriptor = candidate.descriptor
+  return {
+    key: candidate.key,
+    displayName: driver.displayName,
+    descriptor: {
+      vendorId: descriptor.vendorId,
+      productId: descriptor.productId,
+      interfaceNumber: descriptor.interfaceNumber,
+      usagePage: descriptor.usagePage,
+      usage: descriptor.usage,
+      productName: descriptor.productName,
+    },
+  }
+}
+
 export class AuraController {
   /**
    * @param {object} options
@@ -143,11 +176,19 @@ export class AuraController {
     this.currentIntervalMs = 0
     this.lastScanAt = 0
     this.lastLiveAtMs = 0
+    /** Keeps a freshly acquired device owned until an imminent preview starts. */
+    this.prewarmUntilMs = 0
+    this.vendorYieldUntilMs = 0
+    this.vendorYield = null
     this.releaseTask = null
     this.scanPromise = null
     this.disposed = false
     this.lastError = null
     this.lastErrorDetail = null
+    /** Machine-readable failure class: 'permission-denied' | 'hid-error' | null. */
+    this.lastErrorCode = null
+    /** Supported devices whose hidraw node could not be opened (udev hint input). */
+    this.permissionBlocked = []
   }
 
   _optionsForSink(sink) {
@@ -175,6 +216,11 @@ export class AuraController {
     return { ...resolved, brightness: this.config.brightness, lampCount: 201 }
   }
 
+  /** True while the controller's own preview overlay is still playing. */
+  _previewActive(nowMs) {
+    return Boolean(this.previewProgram && nowMs < this.previewUntilMs)
+  }
+
   _effectiveProgram(nowMs = Date.now()) {
     // A preview that was just stopped/expired keeps one more short program that
     // crossfades from the preview colour back to the live state (or to black),
@@ -184,7 +230,7 @@ export class AuraController {
       this.previewRetireProgram = null
       this.previewRetireUntilMs = 0
     }
-    if (this.previewProgram && nowMs < this.previewUntilMs) {
+    if (this._previewActive(nowMs)) {
       const options = this._primaryOptions()
       if (programIsLive(this.previewProgram, nowMs, options)) {
         return this.previewProgram
@@ -225,6 +271,7 @@ export class AuraController {
     const now = Date.now()
     const program = this._effectiveProgram(now)
     const options = this._primaryOptions()
+    const previewActive = this._previewActive(now)
     const activeDevices = Array.from(this.sinks.values(), sink => {
       const resolved = this._optionsForSink(sink)
       const toneKey = program?.base ? TONE_TO_STATE[program.base] : null
@@ -254,9 +301,16 @@ export class AuraController {
     return {
       connected: this.sinks.size > 0,
       detected: devices.length > 0,
+      vendorYield: this.vendorYield,
+      vendorYielded: Boolean(this.vendorYield),
       devices,
       renderIntervalMs: this.currentIntervalMs,
-      lighting: snapshotFromProgram(program, now),
+      lighting: {
+        ...snapshotFromProgram(program, now),
+        // A remote browser controller has no preview overlay of its own: it
+        // replays the Host's effective program, so the flag must travel with it.
+        preview: previewActive,
+      },
       activeState: {
         kind: semanticKindFromProgram(program, now, options),
         base: program?.base ?? null,
@@ -265,6 +319,8 @@ export class AuraController {
       },
       lastError: this.lastError,
       lastErrorDetail: this.lastErrorDetail,
+      lastErrorCode: this.lastErrorCode,
+      permissionBlocked: this.permissionBlocked,
     }
   }
 
@@ -282,6 +338,10 @@ export class AuraController {
       this.previewUntilMs = 0
       this.previewRetireProgram = null
       this.previewRetireUntilMs = 0
+      this.vendorYield = null
+      this.vendorYieldUntilMs = 0
+      this.prewarmUntilMs = 0
+      this._clearPermissionFailure()
       await this.releaseAll()
       this._notify()
       return
@@ -291,6 +351,7 @@ export class AuraController {
       await this.releaseAll()
     }
 
+    this.vendorYieldUntilMs = 0
     this._reconcileLoop()
     this._notify()
   }
@@ -307,9 +368,34 @@ export class AuraController {
     this._notify()
   }
 
+  /**
+   * Acquire the device ahead of an imminent preview.  A cold takeover takes a
+   * few hundred milliseconds, which is longer than an alert flash, so without
+   * this the flash could be over before the first frame reaches the wire.
+   */
+  async prewarm(holdMs = 5000) {
+    if (this.disposed || !this.config.enabled) return
+    if (this.sinks.size > 0) return
+    this.prewarmUntilMs = Math.max(this.prewarmUntilMs, Date.now() + Math.max(1000, holdMs))
+    try {
+      await this.scanNow()
+      // A scan that was already in flight when prewarm started may have
+      // evaluated shouldOwnHardware() before the hold existed; retry once now
+      // that it is visible.  A failing device (asleep / vendor-owned) stays out
+      // of the retry.
+      if (this.sinks.size === 0
+        && this.detectedDevices.length > 0
+        && this.lastError === null
+        && !this.vendorYield) {
+        await this.scanNow()
+      }
+    } catch { /* the preview still starts; the render loop retries the scan */ }
+  }
+
   preview(kind, durationMs = 3500) {
     const clampedMs = Math.max(PREVIEW_MIN_MS, Math.min(PREVIEW_MAX_MS, Number(durationMs) || 3500))
     const now = Date.now()
+    this.vendorYieldUntilMs = 0
     if (this._previewTimer) clearTimeout(this._previewTimer)
     this.previewRetireProgram = null
     this.previewRetireUntilMs = 0
@@ -321,6 +407,8 @@ export class AuraController {
     }
     this.previewProgram = preview
     this.previewUntilMs = now + clampedMs
+    // The prewarm hold exists only to bridge acquisition and this preview.
+    this.prewarmUntilMs = 0
     this._previewTimer = setTimeout(() => {
       this._previewTimer = null
       this._beginPreviewRetire(Date.now())
@@ -351,6 +439,10 @@ export class AuraController {
 
   shouldOwnHardware(nowMs = Date.now()) {
     if (this.disposed || !this.config.enabled) return false
+    if (nowMs < this.prewarmUntilMs) {
+      this.lastLiveAtMs = nowMs
+      return true
+    }
     const program = this._effectiveProgram(nowMs)
     if (programIsLive(program, nowMs, this._primaryOptions())) {
       this.lastLiveAtMs = nowMs
@@ -467,11 +559,26 @@ export class AuraController {
     }
 
     const detectedChanged = JSON.stringify(nextDetected) !== JSON.stringify(this.detectedDevices)
+    const previouslyDetected = this.detectedDevices
     this.detectedDevices = nextDetected
+    if (nextDetected.length === 0) {
+      this.vendorYield = null
+      this.vendorYieldUntilMs = 0
+      this._clearPermissionFailure()
+    }
 
     const currentKeys = new Set(matchedPairs.map(pair => pair.candidate.key))
+    const ownsHardware = this.shouldOwnHardware()
     let sinksChanged = false
-    if (this.shouldOwnHardware()) {
+
+    // An idle scan never takes over, so prove access explicitly or a root-only
+    // node stays invisible until the first turn and a fixed rule keeps a stale
+    // hint.  The takeover loop below handles the busy case on its own.
+    const permissionChanged = ownsHardware
+      ? false
+      : await this._probeIdleAccess(matchedPairs, previouslyDetected)
+
+    if (ownsHardware) {
       for (const { candidate, driver, lamps, identity } of matchedPairs) {
         const duplicate = [...this.sinks.entries()].find(([oldKey, sink]) =>
           sink.identity === identity &&
@@ -490,6 +597,22 @@ export class AuraController {
         try {
           port = await candidate.open()
           const session = await driver.acquire(port, zoneSet)
+          if (session?.skipped) {
+            // The driver declined (vendor app owns the host lighting layer).
+            // Keep the device visible and remember the reason so the UI can
+            // explain why dsh-aura is not taking over.
+            try { await port.close() } catch { /* already closed */ }
+            this.vendorYield = {
+              reason: session.reason,
+              driverId: driver.id,
+              displayName: driver.displayName,
+              productName: candidate.descriptor.productName,
+              at: Date.now(),
+            }
+            this.vendorYieldUntilMs = Date.now() + VENDOR_YIELD_COOLDOWN_MS
+            continue
+          }
+          this.vendorYield = null
           this.sinks.set(candidate.key, {
             key: candidate.key,
             identity,
@@ -514,6 +637,8 @@ export class AuraController {
           })
           this.lastError = null
           this.lastErrorDetail = null
+          this.lastErrorCode = null
+          this.permissionBlocked = []
           sinksChanged = true
         } catch (err) {
           // A failed handshake must not keep the opened handle: on macOS a leaked
@@ -522,7 +647,18 @@ export class AuraController {
           if (port) {
             try { await port.close() } catch { /* already closed */ }
           }
-          this.lastError = describeHidError(err, candidate.descriptor)
+          const permissionDenied = isPermissionDeniedError(err)
+          if (permissionDenied) {
+            const blocked = blockedDeviceEntry({ candidate, driver })
+            if (!this.permissionBlocked.some(entry => entry.key === blocked.key)) {
+              this.permissionBlocked.push(blocked)
+            }
+            this.lastErrorCode = 'permission-denied'
+            this.lastError = describePermissionFailure(driver.displayName, candidate.descriptor)
+          } else {
+            this.lastErrorCode = 'hid-error'
+            this.lastError = describeHidError(err, candidate.descriptor)
+          }
           this.lastErrorDetail = err instanceof Error ? err.message : String(err)
           this._notify()
         }
@@ -532,13 +668,70 @@ export class AuraController {
     if (sinksChanged) {
       this._reconcileLoop()
     }
-    if (detectedChanged || sinksChanged) {
+    if (detectedChanged || sinksChanged || permissionChanged) {
       this._notify()
     }
   }
 
+  /** Drop a stale udev hint without disturbing an unrelated HID error. */
+  _clearPermissionFailure() {
+    this.permissionBlocked = []
+    if (this.lastErrorCode !== 'permission-denied') return
+    this.lastError = null
+    this.lastErrorDetail = null
+    this.lastErrorCode = null
+  }
+
+  /**
+   * Idle scans never take over, so probe newly detected and previously blocked
+   * devices with a cheap open/close: a root-only hidraw node then surfaces
+   * before the first turn, and a fixed rule clears the hint on rescan.
+   * @returns {Promise<boolean>} true when the blocked set changed
+   */
+  async _probeIdleAccess(matchedPairs, previouslyDetected) {
+    const pairsByKey = new Map(matchedPairs.map(pair => [pair.candidate.key, pair]))
+    const seenBefore = new Set(previouslyDetected.map(device => device.key))
+    const targets = new Map()
+    for (const pair of matchedPairs) {
+      if (!seenBefore.has(pair.candidate.key)) targets.set(pair.candidate.key, pair)
+    }
+    for (const blocked of this.permissionBlocked) {
+      const pair = pairsByKey.get(blocked.key)
+      if (pair) targets.set(blocked.key, pair)
+    }
+    if (targets.size === 0) return false
+
+    const blockedNow = []
+    for (const pair of targets.values()) {
+      try {
+        const port = await pair.candidate.open()
+        await port.close()
+      } catch (error) {
+        if (isPermissionDeniedError(error)) blockedNow.push(blockedDeviceEntry(pair))
+      }
+    }
+    const before = this.permissionBlocked.map(entry => entry.key).sort().join(',')
+    const after = blockedNow.map(entry => entry.key).sort().join(',')
+    if (before === after) return false
+
+    this.permissionBlocked = blockedNow
+    if (blockedNow.length === 0) {
+      this._clearPermissionFailure()
+    } else {
+      this.lastErrorCode = 'permission-denied'
+      this.lastError = describePermissionFailure(
+        blockedNow[0].displayName,
+        blockedNow[0].descriptor,
+      )
+    }
+    return true
+  }
+
   async _tick() {
     const nowMs = Date.now()
+    // A vendor skip must not freeze rendering of other devices that already
+    // have a sink; it only suppresses acquisition while no sink is active.
+    if (this.sinks.size === 0 && nowMs < this.vendorYieldUntilMs) return
     if (!this.shouldOwnHardware(nowMs)) {
       this._reconcileLoop(nowMs)
       return
@@ -578,8 +771,19 @@ export class AuraController {
     const takeoverGain = sinceAcquire < TAKEOVER_RAMP_MS
       ? TAKEOVER_FLOOR + (1 - TAKEOVER_FLOOR) * smoothstep01(sinceAcquire / TAKEOVER_RAMP_MS)
       : 1
+    const flashKind = program?.flash?.kind ?? null
+    // A flash stays on the program object until the next program event, so the
+    // driver must be told whether it is *still playing*: otherwise a firmware
+    // effect engine holds the alert colour instead of returning to the base
+    // breathing when the flash is over.
+    const flashActive = Boolean(
+      flashKind && nowMs - program.flash.startedAtMs < flashDurationMs(flashKind, options),
+    )
     const renderOptions = {
       ...options,
+      preview: this._previewActive(nowMs) || Boolean(program?.preview),
+      flash: flashActive ? flashKind : null,
+      flashId: flashActive ? program.flash.id : null,
       flowPhase,
       takeoverGain,
       // While the cold takeover ramp is still running, do not additionally fade
@@ -600,7 +804,7 @@ export class AuraController {
     // `busy` is always cleared and the error path below always runs. The raw
     // promise is retained so a release can wait for this exact write to settle.
     const write = (async () => {
-      await sink.driver.render(sink.session, sink.currentBuf)
+      await sink.driver.render(sink.session, sink.currentBuf, renderOptions)
     })()
     sink.pendingWrite = write
     write.then(() => {

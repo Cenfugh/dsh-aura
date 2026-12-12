@@ -49,6 +49,16 @@ const DICT_ZH = {
   channelWebHidIdle: '浏览器 WebHID 已就绪 — 当前空闲已归还板载灯效',
   channelStandby: '等待设备接入（若使用远程 SSH，可点击右侧授权本地浏览器键盘）',
   channelPaused: '同步已暂停，硬件保持原生板载灯效',
+  channelPermission: '检测到键盘，但当前用户无权打开它的 HID 节点 — 请安装 udev 规则',
+  channelVendorHost: 'Host 灯光层被占用：已跳过接管',
+  vendorHostModeHint: 'Host 灯光层正被占用（G HUB 或另一个进程），dsh-aura 已跳过接管。切到板载模式后即可使用。',
+  vendorProfileHint: '已跳过接管：无法读取键盘的板载 profile。',
+  vendorModeHint: '已跳过接管：无法读取键盘的灯光模式。',
+  permissionHint: '检测到键盘，但当前用户无权打开它的 /dev/hidraw 节点（Linux 默认仅 root 可读写）。执行一次下面的命令安装 udev 规则；最后一行会打印节点权限（正常应为 root:plugdev 660），然后点「重新扫描」：',
+  permissionRetryHint: '如果 ls 输出仍是 root:root，再执行一次最后两条 udevadm 命令。',
+  permissionCopyBtn: '复制命令',
+  permissionCopied: '已复制',
+  permissionCopyFailed: '无法写入剪贴板，请手动复制上面的命令。',
   webhidPairBtn: '授权浏览器 WebHID 键盘',
   rescanBtn: '重新扫描',
   insecureHint: '当前页面非安全上下文（非 localhost / HTTPS），浏览器已禁用 WebHID；SSH 远程请使用端口转发访问 127.0.0.1。',
@@ -116,6 +126,16 @@ const DICT_EN = {
   channelWebHidIdle: 'Browser WebHID ready — onboard lighting active while idle',
   channelStandby: 'Standby — plug in a supported keyboard or pair via WebHID for remote SSH hosts',
   channelPaused: 'Sync paused — keyboard retains native onboard lighting',
+  channelPermission: 'Keyboard detected but this user cannot open its HID node — install the udev rule',
+  channelVendorHost: 'Host lighting layer active: takeover skipped',
+  vendorHostModeHint: 'The host lighting layer is owned by G HUB or another process, so dsh-aura skipped takeover. Switch the keyboard to onboard mode to enable it.',
+  vendorProfileHint: 'Takeover skipped: could not read the keyboard onboard profile.',
+  vendorModeHint: 'Takeover skipped: could not read the keyboard lighting mode.',
+  permissionHint: 'The keyboard is detected but this user cannot open its /dev/hidraw node (Linux defaults to root-only). Run the command below once; its last line prints the node permissions (expected root:plugdev 660), then rescan:',
+  permissionRetryHint: 'If ls still shows root:root, run the last two udevadm commands again.',
+  permissionCopyBtn: 'Copy command',
+  permissionCopied: 'Copied',
+  permissionCopyFailed: 'Clipboard unavailable — copy the command manually.',
   webhidPairBtn: 'Pair via Browser WebHID',
   rescanBtn: 'Rescan',
   insecureHint: 'WebHID requires a secure context (127.0.0.1 / localhost / HTTPS). Use SSH local port forwarding for remote Linux hosts.',
@@ -271,6 +291,30 @@ const STYLES = `
   margin-top: 8px;
   font-size: 12px;
   color: var(--dsw-alias-state-error-primary);
+}
+.dsh-aura-vendor-hint {
+  color: var(--dsw-alias-state-warn-primary);
+}
+.dsh-aura-permission-hint {
+  color: var(--dsw-alias-state-warn-primary);
+}
+.dsh-aura-udev-command {
+  margin: 8px 0;
+  padding: 10px 12px;
+  overflow-x: auto;
+  border-radius: 8px;
+  background: var(--dsw-alias-bg-layer-2);
+  border: 1px solid var(--dsw-alias-border-l1);
+  color: var(--dsw-alias-label-secondary);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11px;
+  line-height: 16px;
+  white-space: pre;
+}
+.dsh-aura-udev-retry {
+  margin-bottom: 8px;
+  font-size: 12px;
+  color: var(--dsw-alias-label-secondary);
 }
 .dsh-aura-row {
   display: flex;
@@ -588,6 +632,7 @@ function createAuraSettingsPage(store, t) {
     const [draftBrightness, setDraftBrightness] = React.useState(null)
     const [localPreview, setLocalPreview] = React.useState(null)
     const [uiError, setUiError] = React.useState(null)
+    const [copiedUdev, setCopiedUdev] = React.useState(false)
     const [animClock, setAnimClock] = React.useState(() => Date.now() / 1000)
     const hostProgramRef = React.useRef(createProgram(Date.now()))
     const flowClockRef = React.useRef({ phase: 0, lastMs: 0 })
@@ -630,10 +675,15 @@ function createAuraSettingsPage(store, t) {
     const webConnected = Boolean(webSnapshot?.connected)
     const webDetected = Boolean(webSnapshot?.detected) || webConnected
     const hostOwns = hostDetected && cfg.transportMode !== 'webhid'
-    const isReady = cfg.enabled && (hostOwns || (webDetected && cfg.transportMode !== 'host'))
+    const vendorYield = (hostOwns ? hostSnapshot?.host?.vendorYield : webSnapshot?.vendorYield) || null
+    const permissionBlocked = Boolean(hostSnapshot?.host?.udev)
+    const isReady = cfg.enabled && !vendorYield && !permissionBlocked
+      && (hostOwns || (webDetected && cfg.transportMode !== 'host'))
 
     let statusLabel = t('channelStandby')
     if (!cfg.enabled) statusLabel = t('channelPaused')
+    else if (permissionBlocked) statusLabel = t('channelPermission')
+    else if (vendorYield) statusLabel = t('channelVendorHost')
     else if (hostOwns) statusLabel = hostConnected ? t('channelHost') : t('channelHostIdle')
     else if (webDetected && cfg.transportMode !== 'host') statusLabel = webConnected ? t('channelWebHidActive') : t('channelWebHidIdle')
 
@@ -677,6 +727,17 @@ function createAuraSettingsPage(store, t) {
       } catch (err) {
         setUiError(err instanceof Error ? err.message : String(err))
       }
+    }
+
+    const copyUdevCommand = () => {
+      const command = hostSnapshot?.host?.udev?.command
+      if (!command) return
+      void runSafe(async () => {
+        if (!navigator.clipboard?.writeText) throw new Error(t('permissionCopyFailed'))
+        await navigator.clipboard.writeText(command)
+        setCopiedUdev(true)
+        setTimeout(() => setCopiedUdev(false), 2000)
+      })
     }
 
     const commitBrightness = () => {
@@ -820,6 +881,26 @@ function createAuraSettingsPage(store, t) {
         activeDevice?.fallback
           ? h('div', { className: 'dsh-aura-device-list' }, `Fallback: ${activeDevice.fallback}`)
           : null,
+        vendorYield
+          ? h('div', { className: 'dsh-aura-device-list dsh-aura-vendor-hint' },
+              t(vendorYield.reason === 'host-layer-active'
+                ? 'vendorHostModeHint'
+                : vendorYield.reason === 'profile-unreadable'
+                  ? 'vendorProfileHint'
+                  : 'vendorModeHint'))
+          : null,
+        hostSnapshot?.host?.udev
+          ? h('div', { className: 'dsh-aura-device-list dsh-aura-permission-hint' },
+              h('div', null, t('permissionHint')),
+              h('pre', { className: 'dsh-aura-udev-command' }, hostSnapshot.host.udev.command),
+              h('div', { className: 'dsh-aura-udev-retry' }, t('permissionRetryHint')),
+              h('button', {
+                type: 'button',
+                className: 'dsh-aura-btn',
+                onClick: copyUdevCommand,
+              }, copiedUdev ? t('permissionCopied') : t('permissionCopyBtn')),
+            )
+          : null,
         !webHidSupport.supported && webHidSupport.reason === 'insecure-context' && !hostOwns && cfg.transportMode !== 'host'
           ? h('div', { className: 'dsh-aura-device-list' }, t('insecureHint'))
           : null,
@@ -829,12 +910,12 @@ function createAuraSettingsPage(store, t) {
         cfg.transportMode === 'host' && hostSnapshot && !hostSnapshot.nodeHidReady
           ? h('div', { className: 'dsh-aura-device-list' }, t('noNodeHidHint'))
           : null,
-        (uiError || networkError || hostSnapshot?.persist?.error || hostSnapshot?.host?.lastError || webSnapshot?.lastError)
+        (uiError || networkError || hostSnapshot?.persist?.error || (permissionBlocked ? null : hostSnapshot?.host?.lastError) || webSnapshot?.lastError)
           ? h('div', {
               className: 'dsh-aura-error',
-              title: hostSnapshot?.persist?.error || hostSnapshot?.host?.lastErrorDetail || '',
+              title: hostSnapshot?.persist?.error || (permissionBlocked ? '' : hostSnapshot?.host?.lastErrorDetail || ''),
             },
-              uiError || networkError || hostSnapshot?.persist?.error || hostSnapshot?.host?.lastError || webSnapshot?.lastError,
+              uiError || networkError || hostSnapshot?.persist?.error || (permissionBlocked ? null : hostSnapshot?.host?.lastError) || webSnapshot?.lastError,
             )
           : null,
       ),
