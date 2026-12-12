@@ -11,6 +11,7 @@ import {
   COLOR_MODES,
   LIGHTING_REVISION,
   MOTIONS,
+  buildLinuxUdevHint,
   createDefaultDriverRegistry,
   parseHexColor,
 } from './src/core/index.js'
@@ -228,6 +229,7 @@ export function apply(ctx, rawConfig) {
 
   function buildStatusSnapshot() {
     const hostSnap = hostController.snapshot()
+    const udev = buildLinuxUdevHint(hostSnap, process.platform)
     let activeTransport = 'idle'
     if (config.enabled) {
       if (config.transportMode === 'webhid') {
@@ -246,7 +248,7 @@ export function apply(ctx, rawConfig) {
       lighting: hostSnap.lighting,
       activeTransport,
       nodeHidReady,
-      host: hostSnap,
+      host: udev ? { ...hostSnap, udev } : hostSnap,
       persist: persistStatus(),
       drivers: registry.list().map(d => ({
         id: d.id,
@@ -737,13 +739,17 @@ export function apply(ctx, rawConfig) {
             ? ` | dev0 frames=${first.frames ?? 0} range=${first.peakRange ? `[${first.peakRange.join('..')}]/${Math.round((first.peakWindowMs || 0) / 1000)}s` : '?'} breath=${first.breath ? `${first.breath.hz}Hz/${first.breath.amplitude}` : 'n/a'} age=${first.lastWriteAgeMs ?? '?'}ms interval=${v.host?.renderIntervalMs ?? '?'}ms`
             : ''
           const errText = v.host?.lastError ? ` | err=${v.host.lastError}` : ''
+          const udev = v.host?.udev
+          const udevText = udev
+            ? ' | permission denied: install the udev rule once (Settings → Ambient aura shows the exact command, or run "npm run udev -- --install"), then rescan'
+            : ''
           const vend = v.host?.vendorYield
           const yieldText = vend
             ? ` | skipped: ${vend.displayName || 'device'} (${vend.reason === 'host-layer-active' ? 'host lighting layer active' : vend.reason})`
             : ''
           return [{
             type: 'text',
-            text: `Aura [${v.activeTransport}] renderer=${v.renderer || 'unknown'} base=${v.lighting?.base ?? 'off'} flash=${flash} brightness=${v.config?.brightness ?? 0}% fps=${v.config?.fps ?? 45} mode=${v.config?.colorMode || 'auto'}/${v.config?.motion || 'auto'} zones=${(v.config?.zones || []).join('+')} ${persistText} | host devices: ${devSummary}${yieldText}${diag}${errText}`,
+            text: `Aura [${v.activeTransport}] renderer=${v.renderer || 'unknown'} base=${v.lighting?.base ?? 'off'} flash=${flash} brightness=${v.config?.brightness ?? 0}% fps=${v.config?.fps ?? 45} mode=${v.config?.colorMode || 'auto'}/${v.config?.motion || 'auto'} zones=${(v.config?.zones || []).join('+')} ${persistText} | host devices: ${devSummary}${yieldText}${udevText}${diag}${errText}`,
           }]
         },
       },

@@ -3,6 +3,14 @@
  */
 export { crc16CcittFalse } from './crc16.js'
 export {
+  LINUX_UDEV_RULE_PATH,
+  LINUX_UDEV_GROUP,
+  isPermissionDeniedError,
+  buildUdevRuleLines,
+  buildUdevInstallScript,
+  buildLinuxUdevHint,
+} from './hid-access.js'
+export {
   COLOR_MODES,
   MOTIONS,
   BASE_STATES,

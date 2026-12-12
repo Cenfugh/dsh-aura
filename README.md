@@ -34,9 +34,9 @@
 | DSH | `>=0.2.2-rc.1 <0.3.0`；硬件实测 `0.2.2-rc.5`；`0.2.2-rc.1` 已按插件用到的接口核对 |
 | Node（DSH Host） | `>=24.9.0`（DSH 自身要求） |
 | Node（仅 `dsh-aura/core`） | `>=20.10.0` |
-| 操作系统 | macOS：MADE90 2.4GHz 与 Logitech G PRO X TKL RAPID 已实测。Windows：Logitech 的 Host（`node-hid`）通道已在 Windows 11 实测，HID++ short/long 集合会合并为同一个端口；MADE90 驱动在 Windows 上协议可用但未真机验证。Linux：需要 `hidraw` + udev；Logitech 未真机验证。 |
+| 操作系统 | macOS：MADE90 2.4GHz 与 Logitech G PRO X TKL RAPID 已实测。Windows：Logitech 的 Host（`node-hid`）通道已在 Windows 11 实测，HID++ short/long 集合会合并为同一个端口；MADE90 驱动在 Windows 上协议可用但未真机验证。Linux：需要 `hidraw` + udev 规则；Logitech 已在 Debian 13 的 Host（`node-hid`）通道实测。 |
 | 浏览器 WebHID | 基于 Chromium 的 Chrome / Edge / Opera。Firefox 和 Safari 不提供 WebHID。Windows 上浏览器会把 HID++ 的 short/long 集合列为两个设备，首次授权时请把两者都选中（该通道的 Windows 合并逻辑已实现，但未做浏览器真机验证；同型号键盘只支持一把）。 |
-| 硬件 | MADE90 2.4GHz：已验证。MADE90 有线：best-effort。Logitech G PRO X TKL RAPID：macOS 与 Windows 已验证（整键盘固件常亮/呼吸，G HUB 共存）；Linux 未实测。QMK/VIA 通用驱动：协议层支持，未做硬件实测。 |
+| 硬件 | MADE90 2.4GHz：已验证。MADE90 有线：best-effort。Logitech G PRO X TKL RAPID：macOS 与 Windows 已验证（整键盘固件常亮/呼吸，G HUB 共存）；Debian 13 的 Linux Host（`node-hid`）已实测（需 udev 规则）。QMK/VIA 通用驱动：协议层支持，未做硬件实测。 |
 
 `dsh-aura` 仍处于 1.0 之前：配置和 `dsh-aura/core` API 可能在小版本之间变化。如果你把 core 嵌入自己的项目，建议锁定版本。
 
@@ -52,7 +52,7 @@ Windows 会把同一个厂商接口拆成两个顶层集合：short 报告（usa
 - 状态灯由键盘固件的 Fixed / Breathing effect 渲染（`steady` / `breath`）；颜色随 dsh 状态切换，host 只在状态变化时写一次 `0x8071`，不做逐键 `0x8081` 流式刷新。
 - 错误 / 待确认告警在固件上表现为一次静态色闪烁（固件同一时刻只有一个 effect），驱动会跳过 250ms 稳定去抖和呼吸最暗点等待，立即上色并保持整个闪烁时长；预览前会先预热 HID 句柄，避免冷接管耗时超过闪烁本身。
 - 状态色变化会先量化并稳定 250ms，再等到当前呼吸的**最暗点**才写 effect，避免 preview 闪烁或亮处切换导致呼吸被重置。
-- 平台范围：macOS 与 Windows（Host `node-hid`）已验证；Windows 浏览器 WebHID 走同样的 short/long 集合合并，但尚未做浏览器真机验证，首次授权时需同时选中两个集合；Linux 未真机验证。
+- 平台范围：macOS 与 Windows（Host `node-hid`）已验证；Windows 浏览器 WebHID 走同样的 short/long 集合合并，但尚未做浏览器真机验证，首次授权时需同时选中两个集合；Linux 已在 Debian 13 以 Host `node-hid` 实测（需 udev 规则），Linux 浏览器 WebHID 未做浏览器真机验证。
 - 不读 G HUB 私有配置；只读键盘自己的 user directory / profile 描述符。
 - 只写 volatile 效果，不写键盘板载 Flash / NV 配置。
 - 目前 dsh-aura 的状态色是**整键盘单色**（`steady` / `breath`）；逐键 `0x8081` 空间灯效计划在后续版本提供。
@@ -131,25 +131,51 @@ dsh plugin --profile web add /absolute/path/to/dsh-aura
 
 ---
 
-## Linux `udev` 权限（本机 Linux Host / 浏览器）
+## Linux `udev` 权限（本机 Linux Host）
 
-在 Linux 上，给当前用户授予键盘 `hidraw` 节点的访问权限（`/etc/udev/rules.d/70-dsh-aura.rules`）：
+Linux 默认把 `/dev/hidraw*` 建成 `root:root 600`：插件能通过 libudev **枚举**到键盘，却打不开厂商接口。安装一次 udev 规则即可（`/etc/udev/rules.d/70-dsh-aura.rules`）：
 
 ```udev
+# Logitech G PRO X TKL RAPID (046d:c35b) — 只放行 HID++ 厂商接口 (USB iface 2)。
+# udev 的 ATTRS 是“粘性”的：一条规则里的 ATTRS 必须在同一 sysfs 层级解析。
+# idVendor/idProduct 在 USB 设备层，bInterfaceNumber 在接口层，所以拆成两条：
+# 第一条打标记，第二条用标记 + 接口号收紧权限。
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="046d", ATTRS{idProduct}=="c35b", ENV{DSH_AURA_DEV_046D_C35B}="1"
+SUBSYSTEM=="hidraw", ENV{DSH_AURA_DEV_046D_C35B}=="1", ATTRS{bInterfaceNumber}=="02", MODE="0660", GROUP="plugdev", TAG+="uaccess"
+
 # MelGeek 键盘和 2.4GHz 接收器
-SUBSYSTEM=="hidraw", ATTRS{idVendor}=="3854", MODE="0660", TAG+="uaccess"
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="3854", MODE="0660", GROUP="plugdev", TAG+="uaccess"
 
 # 其他 QMK/VIA 键盘：把 1234 换成 `lsusb` 看到的 vendor id
-SUBSYSTEM=="hidraw", ATTRS{idVendor}=="1234", MODE="0660", TAG+="uaccess"
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="1234", MODE="0660", GROUP="plugdev", TAG+="uaccess"
 ```
 
-重新加载规则：
+- 接口限定必须像上面那样**拆成两条规则**（`ENV{DSH_AURA_DEV_…}` 只是内部标记）。udev 的 `ATTRS` 搜索是“粘性”的：同一条规则里的所有 `ATTRS` 必须能在同一层级解析，`idVendor` 在 USB 设备层、`bInterfaceNumber` 在接口层，混在一条里永远不会匹配。
+- 这样键盘的按键输入接口保持 `root:root 600`，plugdev 组的其他进程拿不到按键流。
+- `GROUP="plugdev"` 适用于无头 / 纯 SSH 主机；没有 logind seat 时 `TAG+="uaccess"` 不生效。本地图形桌面登录的用户也可以只依赖 `uaccess`。
+- `plugdev` 是 Debian/Ubuntu 的惯例组；Fedora/openSUSE 等可能没有。若 `getent group plugdev` 为空，把规则里的 `GROUP="plugdev"` 换成你所在且存在的组（例如 `users`），或在本地图形会话下依赖 `uaccess`。
+- 当前用户必须在 `plugdev` 组里：`sudo usermod -aG plugdev $USER`（组变更需要重新登录）。
+
+也可以用仓库自带的小工具生成/安装：
 
 ```bash
-sudo udevadm control --reload-rules && sudo udevadm trigger
+npm run udev               # 只打印检测到的设备对应的规则，不做任何修改
+npm run udev -- --install  # 通过 sudo 写入并 reload udev
 ```
 
-`TAG+="uaccess"` 依赖本地 logind seat。对于无头或纯 SSH 主机，可以改用用户组（例如 `GROUP="plugdev"` 并把用户加入 `plugdev`）。
+当插件枚举到键盘但打不开时，**设置 → 氛围外设** 会显示同样的规则和「复制命令」按钮，`aura_control status` 与 `npm run doctor` 也会给出提示。手动安装后重新加载规则：
+
+```bash
+sudo udevadm control --reload-rules
+sudo udevadm trigger --subsystem-match=hidraw --action=change
+sudo udevadm settle --timeout=5
+# udevd 偶发用旧规则集处理新规则后的第一次 change 事件，再触发一次
+sudo udevadm trigger --subsystem-match=hidraw --action=change
+sudo udevadm settle --timeout=5
+ls -l /dev/hidraw*
+```
+
+如果 `ls` 仍显示 `root:root`，再执行一次最后两条 `udevadm` 命令；`npm run udev -- --install` 会自动重试并校验。
 
 当没有匹配平台的预编译二进制、需要从源码构建 `node-hid` 时，需要 libudev 头文件：Debian/Ubuntu 上是 `libudev-dev`，Fedora 上是 `systemd-devel`，openSUSE 上是 `libudev-devel`。
 
@@ -187,7 +213,7 @@ controller.setProgram(program)
 ## 排障
 
 - **macOS 或 Windows 上出现 `exclusive access` / `device already open`**：键盘可能处于休眠状态，另一个灯效软件（MelGeek Hive、OpenRGB 等）仍占用 Raw HID 集合，或休眠 / 唤醒后残留了旧句柄。插件在接管或写入失败时会先把键盘归还再关闭；当同一设备以新的 HID 路径重新枚举时，也会释放旧 sink。按一下键盘唤醒，关闭其他灯效软件，然后点击 **重新扫描**。Windows 的 HID 句柄通常可共享，但仍可能被独占打开的厂商软件挡住：关掉该软件后重新插拔键盘或接收器。
-- **Linux：能检测到设备但无法打开**：检查上面的 udev 规则，并确认当前用户可以读取 `hidraw` 节点（`ls -l /dev/hidraw*`）。修改用户组后需要重新登录。
+- **Linux：能检测到设备但无法打开**：先用 `ls -l /dev/hidraw*` 看节点属组。此时 **设置 → 氛围外设** 会给出针对该设备的 udev 规则和复制按钮，执行后点 **重新扫描**；也可以运行 `npm run udev -- --install`。纯 SSH 会话没有 logind seat，`uaccess` 不生效，所以规则必须带 `GROUP="plugdev"`，且当前用户在 `plugdev` 组里（`sudo usermod -aG plugdev $USER` 后重新登录）。
 - **键盘休眠时没有效果**：Raw HID 写入无法可靠唤醒休眠中的键盘。先按键唤醒，再预览或重新扫描。
 - **`node-hid` 不可用**：插件仍会继续运行并回退到浏览器 WebHID；设置面板会显示当前使用的通道。
 - **浏览器不支持 WebHID**：Firefox 和 Safari 没有实现 WebHID。请使用 Chrome / Edge，或使用本机 Host 的 `node-hid` 通道。

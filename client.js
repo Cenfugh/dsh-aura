@@ -62,6 +62,13 @@ function crc16CcittFalse(bytes) {
   return crc;
 }
 
+// src/core/hid-access.js
+var PERMISSION_ERROR_PATTERN = /permission denied|operation not permitted|\bEACCES\b|\bEPERM\b|access is denied/i;
+function isPermissionDeniedError(error) {
+  const raw = error instanceof Error ? error.message : String(error ?? "");
+  return PERMISSION_ERROR_PATTERN.test(raw);
+}
+
 // src/core/lighting.js
 var COLOR_MODES = Object.freeze(["single", "state"]);
 var MOTIONS = Object.freeze(["steady", "breath", "flow"]);
@@ -763,6 +770,29 @@ function describeHidError(err, descriptor) {
   }
   return raw;
 }
+function formatUsbId(descriptor) {
+  const vendor = (descriptor?.vendorId ?? 0).toString(16).padStart(4, "0");
+  const product = (descriptor?.productId ?? 0).toString(16).padStart(4, "0");
+  return `${vendor}:${product}`;
+}
+function describePermissionFailure(displayName, descriptor) {
+  return `${displayName} (${formatUsbId(descriptor)}) is present but this user cannot open its HID node (permission denied). Rescan after granting access.`;
+}
+function blockedDeviceEntry({ candidate, driver }) {
+  const descriptor = candidate.descriptor;
+  return {
+    key: candidate.key,
+    displayName: driver.displayName,
+    descriptor: {
+      vendorId: descriptor.vendorId,
+      productId: descriptor.productId,
+      interfaceNumber: descriptor.interfaceNumber,
+      usagePage: descriptor.usagePage,
+      usage: descriptor.usage,
+      productName: descriptor.productName
+    }
+  };
+}
 var AuraController = class {
   /**
    * @param {object} options
@@ -815,6 +845,8 @@ var AuraController = class {
     this.disposed = false;
     this.lastError = null;
     this.lastErrorDetail = null;
+    this.lastErrorCode = null;
+    this.permissionBlocked = [];
   }
   _optionsForSink(sink) {
     const resolved = resolvePresentation({
@@ -925,7 +957,9 @@ var AuraController = class {
         ending: program?.ending?.kind ?? null
       },
       lastError: this.lastError,
-      lastErrorDetail: this.lastErrorDetail
+      lastErrorDetail: this.lastErrorDetail,
+      lastErrorCode: this.lastErrorCode,
+      permissionBlocked: this.permissionBlocked
     };
   }
   async configure(patch) {
@@ -944,6 +978,7 @@ var AuraController = class {
       this.vendorYield = null;
       this.vendorYieldUntilMs = 0;
       this.prewarmUntilMs = 0;
+      this._clearPermissionFailure();
       await this.releaseAll();
       this._notify();
       return;
@@ -1131,14 +1166,18 @@ var AuraController = class {
       matchedPairs.push({ candidate, driver, lamps, identity: deviceIdentity(candidate.descriptor) });
     }
     const detectedChanged = JSON.stringify(nextDetected) !== JSON.stringify(this.detectedDevices);
+    const previouslyDetected = this.detectedDevices;
     this.detectedDevices = nextDetected;
     if (nextDetected.length === 0) {
       this.vendorYield = null;
       this.vendorYieldUntilMs = 0;
+      this._clearPermissionFailure();
     }
     const currentKeys = new Set(matchedPairs.map((pair) => pair.candidate.key));
+    const ownsHardware = this.shouldOwnHardware();
     let sinksChanged = false;
-    if (this.shouldOwnHardware()) {
+    const permissionChanged = ownsHardware ? false : await this._probeIdleAccess(matchedPairs, previouslyDetected);
+    if (ownsHardware) {
       for (const { candidate, driver, lamps, identity } of matchedPairs) {
         const duplicate = [...this.sinks.entries()].find(
           ([oldKey, sink]) => sink.identity === identity && oldKey !== candidate.key && !currentKeys.has(oldKey)
@@ -1201,6 +1240,8 @@ var AuraController = class {
           });
           this.lastError = null;
           this.lastErrorDetail = null;
+          this.lastErrorCode = null;
+          this.permissionBlocked = [];
           sinksChanged = true;
         } catch (err) {
           if (port) {
@@ -1209,7 +1250,18 @@ var AuraController = class {
             } catch {
             }
           }
-          this.lastError = describeHidError(err, candidate.descriptor);
+          const permissionDenied = isPermissionDeniedError(err);
+          if (permissionDenied) {
+            const blocked = blockedDeviceEntry({ candidate, driver });
+            if (!this.permissionBlocked.some((entry) => entry.key === blocked.key)) {
+              this.permissionBlocked.push(blocked);
+            }
+            this.lastErrorCode = "permission-denied";
+            this.lastError = describePermissionFailure(driver.displayName, candidate.descriptor);
+          } else {
+            this.lastErrorCode = "hid-error";
+            this.lastError = describeHidError(err, candidate.descriptor);
+          }
           this.lastErrorDetail = err instanceof Error ? err.message : String(err);
           this._notify();
         }
@@ -1218,9 +1270,59 @@ var AuraController = class {
     if (sinksChanged) {
       this._reconcileLoop();
     }
-    if (detectedChanged || sinksChanged) {
+    if (detectedChanged || sinksChanged || permissionChanged) {
       this._notify();
     }
+  }
+  /** Drop a stale udev hint without disturbing an unrelated HID error. */
+  _clearPermissionFailure() {
+    this.permissionBlocked = [];
+    if (this.lastErrorCode !== "permission-denied") return;
+    this.lastError = null;
+    this.lastErrorDetail = null;
+    this.lastErrorCode = null;
+  }
+  /**
+   * Idle scans never take over, so probe newly detected and previously blocked
+   * devices with a cheap open/close: a root-only hidraw node then surfaces
+   * before the first turn, and a fixed rule clears the hint on rescan.
+   * @returns {Promise<boolean>} true when the blocked set changed
+   */
+  async _probeIdleAccess(matchedPairs, previouslyDetected) {
+    const pairsByKey = new Map(matchedPairs.map((pair) => [pair.candidate.key, pair]));
+    const seenBefore = new Set(previouslyDetected.map((device) => device.key));
+    const targets = /* @__PURE__ */ new Map();
+    for (const pair of matchedPairs) {
+      if (!seenBefore.has(pair.candidate.key)) targets.set(pair.candidate.key, pair);
+    }
+    for (const blocked of this.permissionBlocked) {
+      const pair = pairsByKey.get(blocked.key);
+      if (pair) targets.set(blocked.key, pair);
+    }
+    if (targets.size === 0) return false;
+    const blockedNow = [];
+    for (const pair of targets.values()) {
+      try {
+        const port = await pair.candidate.open();
+        await port.close();
+      } catch (error) {
+        if (isPermissionDeniedError(error)) blockedNow.push(blockedDeviceEntry(pair));
+      }
+    }
+    const before = this.permissionBlocked.map((entry) => entry.key).sort().join(",");
+    const after = blockedNow.map((entry) => entry.key).sort().join(",");
+    if (before === after) return false;
+    this.permissionBlocked = blockedNow;
+    if (blockedNow.length === 0) {
+      this._clearPermissionFailure();
+    } else {
+      this.lastErrorCode = "permission-denied";
+      this.lastError = describePermissionFailure(
+        blockedNow[0].displayName,
+        blockedNow[0].descriptor
+      );
+    }
+    return true;
   }
   async _tick() {
     const nowMs = Date.now();
@@ -4625,10 +4727,16 @@ var DICT_ZH = {
   channelWebHidIdle: "\u6D4F\u89C8\u5668 WebHID \u5DF2\u5C31\u7EEA \u2014 \u5F53\u524D\u7A7A\u95F2\u5DF2\u5F52\u8FD8\u677F\u8F7D\u706F\u6548",
   channelStandby: "\u7B49\u5F85\u8BBE\u5907\u63A5\u5165\uFF08\u82E5\u4F7F\u7528\u8FDC\u7A0B SSH\uFF0C\u53EF\u70B9\u51FB\u53F3\u4FA7\u6388\u6743\u672C\u5730\u6D4F\u89C8\u5668\u952E\u76D8\uFF09",
   channelPaused: "\u540C\u6B65\u5DF2\u6682\u505C\uFF0C\u786C\u4EF6\u4FDD\u6301\u539F\u751F\u677F\u8F7D\u706F\u6548",
+  channelPermission: "\u68C0\u6D4B\u5230\u952E\u76D8\uFF0C\u4F46\u5F53\u524D\u7528\u6237\u65E0\u6743\u6253\u5F00\u5B83\u7684 HID \u8282\u70B9 \u2014 \u8BF7\u5B89\u88C5 udev \u89C4\u5219",
   channelVendorHost: "Host \u706F\u5149\u5C42\u88AB\u5360\u7528\uFF1A\u5DF2\u8DF3\u8FC7\u63A5\u7BA1",
   vendorHostModeHint: "Host \u706F\u5149\u5C42\u6B63\u88AB\u5360\u7528\uFF08G HUB \u6216\u53E6\u4E00\u4E2A\u8FDB\u7A0B\uFF09\uFF0Cdsh-aura \u5DF2\u8DF3\u8FC7\u63A5\u7BA1\u3002\u5207\u5230\u677F\u8F7D\u6A21\u5F0F\u540E\u5373\u53EF\u4F7F\u7528\u3002",
   vendorProfileHint: "\u5DF2\u8DF3\u8FC7\u63A5\u7BA1\uFF1A\u65E0\u6CD5\u8BFB\u53D6\u952E\u76D8\u7684\u677F\u8F7D profile\u3002",
   vendorModeHint: "\u5DF2\u8DF3\u8FC7\u63A5\u7BA1\uFF1A\u65E0\u6CD5\u8BFB\u53D6\u952E\u76D8\u7684\u706F\u5149\u6A21\u5F0F\u3002",
+  permissionHint: "\u68C0\u6D4B\u5230\u952E\u76D8\uFF0C\u4F46\u5F53\u524D\u7528\u6237\u65E0\u6743\u6253\u5F00\u5B83\u7684 /dev/hidraw \u8282\u70B9\uFF08Linux \u9ED8\u8BA4\u4EC5 root \u53EF\u8BFB\u5199\uFF09\u3002\u6267\u884C\u4E00\u6B21\u4E0B\u9762\u7684\u547D\u4EE4\u5B89\u88C5 udev \u89C4\u5219\uFF1B\u6700\u540E\u4E00\u884C\u4F1A\u6253\u5370\u8282\u70B9\u6743\u9650\uFF08\u6B63\u5E38\u5E94\u4E3A root:plugdev 660\uFF09\uFF0C\u7136\u540E\u70B9\u300C\u91CD\u65B0\u626B\u63CF\u300D\uFF1A",
+  permissionRetryHint: "\u5982\u679C ls \u8F93\u51FA\u4ECD\u662F root:root\uFF0C\u518D\u6267\u884C\u4E00\u6B21\u6700\u540E\u4E24\u6761 udevadm \u547D\u4EE4\u3002",
+  permissionCopyBtn: "\u590D\u5236\u547D\u4EE4",
+  permissionCopied: "\u5DF2\u590D\u5236",
+  permissionCopyFailed: "\u65E0\u6CD5\u5199\u5165\u526A\u8D34\u677F\uFF0C\u8BF7\u624B\u52A8\u590D\u5236\u4E0A\u9762\u7684\u547D\u4EE4\u3002",
   webhidPairBtn: "\u6388\u6743\u6D4F\u89C8\u5668 WebHID \u952E\u76D8",
   rescanBtn: "\u91CD\u65B0\u626B\u63CF",
   insecureHint: "\u5F53\u524D\u9875\u9762\u975E\u5B89\u5168\u4E0A\u4E0B\u6587\uFF08\u975E localhost / HTTPS\uFF09\uFF0C\u6D4F\u89C8\u5668\u5DF2\u7981\u7528 WebHID\uFF1BSSH \u8FDC\u7A0B\u8BF7\u4F7F\u7528\u7AEF\u53E3\u8F6C\u53D1\u8BBF\u95EE 127.0.0.1\u3002",
@@ -4695,10 +4803,16 @@ var DICT_EN = {
   channelWebHidIdle: "Browser WebHID ready \u2014 onboard lighting active while idle",
   channelStandby: "Standby \u2014 plug in a supported keyboard or pair via WebHID for remote SSH hosts",
   channelPaused: "Sync paused \u2014 keyboard retains native onboard lighting",
+  channelPermission: "Keyboard detected but this user cannot open its HID node \u2014 install the udev rule",
   channelVendorHost: "Host lighting layer active: takeover skipped",
   vendorHostModeHint: "The host lighting layer is owned by G HUB or another process, so dsh-aura skipped takeover. Switch the keyboard to onboard mode to enable it.",
   vendorProfileHint: "Takeover skipped: could not read the keyboard onboard profile.",
   vendorModeHint: "Takeover skipped: could not read the keyboard lighting mode.",
+  permissionHint: "The keyboard is detected but this user cannot open its /dev/hidraw node (Linux defaults to root-only). Run the command below once; its last line prints the node permissions (expected root:plugdev 660), then rescan:",
+  permissionRetryHint: "If ls still shows root:root, run the last two udevadm commands again.",
+  permissionCopyBtn: "Copy command",
+  permissionCopied: "Copied",
+  permissionCopyFailed: "Clipboard unavailable \u2014 copy the command manually.",
   webhidPairBtn: "Pair via Browser WebHID",
   rescanBtn: "Rescan",
   insecureHint: "WebHID requires a secure context (127.0.0.1 / localhost / HTTPS). Use SSH local port forwarding for remote Linux hosts.",
@@ -4856,6 +4970,27 @@ var STYLES = `
 }
 .dsh-aura-vendor-hint {
   color: var(--dsw-alias-state-warn-primary);
+}
+.dsh-aura-permission-hint {
+  color: var(--dsw-alias-state-warn-primary);
+}
+.dsh-aura-udev-command {
+  margin: 8px 0;
+  padding: 10px 12px;
+  overflow-x: auto;
+  border-radius: 8px;
+  background: var(--dsw-alias-bg-layer-2);
+  border: 1px solid var(--dsw-alias-border-l1);
+  color: var(--dsw-alias-label-secondary);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11px;
+  line-height: 16px;
+  white-space: pre;
+}
+.dsh-aura-udev-retry {
+  margin-bottom: 8px;
+  font-size: 12px;
+  color: var(--dsw-alias-label-secondary);
 }
 .dsh-aura-row {
   display: flex;
@@ -5159,6 +5294,7 @@ function createAuraSettingsPage(store, t) {
     const [draftBrightness, setDraftBrightness] = import_react.default.useState(null);
     const [localPreview, setLocalPreview] = import_react.default.useState(null);
     const [uiError, setUiError] = import_react.default.useState(null);
+    const [copiedUdev, setCopiedUdev] = import_react.default.useState(false);
     const [animClock, setAnimClock] = import_react.default.useState(() => Date.now() / 1e3);
     const hostProgramRef = import_react.default.useRef(createProgram(Date.now()));
     const flowClockRef = import_react.default.useRef({ phase: 0, lastMs: 0 });
@@ -5199,9 +5335,11 @@ function createAuraSettingsPage(store, t) {
     const webDetected = Boolean(webSnapshot?.detected) || webConnected;
     const hostOwns = hostDetected && cfg.transportMode !== "webhid";
     const vendorYield = (hostOwns ? hostSnapshot?.host?.vendorYield : webSnapshot?.vendorYield) || null;
-    const isReady = cfg.enabled && !vendorYield && (hostOwns || webDetected && cfg.transportMode !== "host");
+    const permissionBlocked = Boolean(hostSnapshot?.host?.udev);
+    const isReady = cfg.enabled && !vendorYield && !permissionBlocked && (hostOwns || webDetected && cfg.transportMode !== "host");
     let statusLabel = t("channelStandby");
     if (!cfg.enabled) statusLabel = t("channelPaused");
+    else if (permissionBlocked) statusLabel = t("channelPermission");
     else if (vendorYield) statusLabel = t("channelVendorHost");
     else if (hostOwns) statusLabel = hostConnected ? t("channelHost") : t("channelHostIdle");
     else if (webDetected && cfg.transportMode !== "host") statusLabel = webConnected ? t("channelWebHidActive") : t("channelWebHidIdle");
@@ -5237,6 +5375,16 @@ function createAuraSettingsPage(store, t) {
       } catch (err) {
         setUiError(err instanceof Error ? err.message : String(err));
       }
+    };
+    const copyUdevCommand = () => {
+      const command = hostSnapshot?.host?.udev?.command;
+      if (!command) return;
+      void runSafe(async () => {
+        if (!navigator.clipboard?.writeText) throw new Error(t("permissionCopyFailed"));
+        await navigator.clipboard.writeText(command);
+        setCopiedUdev(true);
+        setTimeout(() => setCopiedUdev(false), 2e3);
+      });
     };
     const commitBrightness = () => {
       if (draftBrightness !== null) {
@@ -5383,16 +5531,28 @@ function createAuraSettingsPage(store, t) {
           { className: "dsh-aura-device-list dsh-aura-vendor-hint" },
           t(vendorYield.reason === "host-layer-active" ? "vendorHostModeHint" : vendorYield.reason === "profile-unreadable" ? "vendorProfileHint" : "vendorModeHint")
         ) : null,
+        hostSnapshot?.host?.udev ? h(
+          "div",
+          { className: "dsh-aura-device-list dsh-aura-permission-hint" },
+          h("div", null, t("permissionHint")),
+          h("pre", { className: "dsh-aura-udev-command" }, hostSnapshot.host.udev.command),
+          h("div", { className: "dsh-aura-udev-retry" }, t("permissionRetryHint")),
+          h("button", {
+            type: "button",
+            className: "dsh-aura-btn",
+            onClick: copyUdevCommand
+          }, copiedUdev ? t("permissionCopied") : t("permissionCopyBtn"))
+        ) : null,
         !webHidSupport.supported && webHidSupport.reason === "insecure-context" && !hostOwns && cfg.transportMode !== "host" ? h("div", { className: "dsh-aura-device-list" }, t("insecureHint")) : null,
         !webHidSupport.supported && webHidSupport.reason === "no-webhid-api" && !hostOwns && cfg.transportMode !== "host" ? h("div", { className: "dsh-aura-device-list" }, t("noWebHidHint")) : null,
         cfg.transportMode === "host" && hostSnapshot && !hostSnapshot.nodeHidReady ? h("div", { className: "dsh-aura-device-list" }, t("noNodeHidHint")) : null,
-        uiError || networkError || hostSnapshot?.persist?.error || hostSnapshot?.host?.lastError || webSnapshot?.lastError ? h(
+        uiError || networkError || hostSnapshot?.persist?.error || (permissionBlocked ? null : hostSnapshot?.host?.lastError) || webSnapshot?.lastError ? h(
           "div",
           {
             className: "dsh-aura-error",
-            title: hostSnapshot?.persist?.error || hostSnapshot?.host?.lastErrorDetail || ""
+            title: hostSnapshot?.persist?.error || (permissionBlocked ? "" : hostSnapshot?.host?.lastErrorDetail || "")
           },
-          uiError || networkError || hostSnapshot?.persist?.error || hostSnapshot?.host?.lastError || webSnapshot?.lastError
+          uiError || networkError || hostSnapshot?.persist?.error || (permissionBlocked ? null : hostSnapshot?.host?.lastError) || webSnapshot?.lastError
         ) : null
       ),
       h(

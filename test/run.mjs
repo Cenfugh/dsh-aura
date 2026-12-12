@@ -16,12 +16,16 @@ import {
   AuraController,
   DriverRegistry,
   advanceFlowClock,
+  buildLinuxUdevHint,
+  buildUdevInstallScript,
+  buildUdevRuleLines,
   createDefaultDriverRegistry,
   createProgram,
   crc16CcittFalse,
   encodeMelgeekColorChunks,
   encodeMelgeekPacket,
   flashDurationMs,
+  isPermissionDeniedError,
   parseMelgeekWirelessAck,
   previewProgram,
   programFromSnapshot,
@@ -126,6 +130,67 @@ test('CRC-16/CCITT-FALSE matches standard 123456789 check value 0x29B1', () => {
   const ascii = new TextEncoder().encode('123456789')
   assert.equal(crc16CcittFalse(ascii), 0x29b1)
   assert.equal(crc16CcittFalse(new Uint8Array([0x01])), 0xf1d1)
+})
+
+test('udev rule builder splits identity from interface scope (sticky ATTRS), dedupes, and emits an installer', () => {
+  const logitech = { vendorId: 0x046d, productId: 0xc35b, interfaceNumber: 2, productName: 'PRO X RAPID' }
+  const lines = buildUdevRuleLines([
+    logitech,
+    { ...logitech },
+    { vendorId: 0x3854, productId: 0x0303, interfaceNumber: 2, productName: 'MADE90' },
+  ])
+  assert.equal(lines.length, 4, 'one identity marker + one scoped permission rule per device')
+  // Identity rule: USB-device level only, no permissions.
+  assert.match(lines[0], /ATTRS\{idVendor\}=="046d"/)
+  assert.match(lines[0], /ATTRS\{idProduct\}=="c35b"/)
+  assert.match(lines[0], /ENV\{DSH_AURA_DEV_046D_C35B\}="1"/)
+  assert.equal(lines[0].includes('MODE='), false)
+  // Scoped rule: marker + the single interface attribute (same sysfs level).
+  assert.match(lines[1], /ENV\{DSH_AURA_DEV_046D_C35B\}=="1"/)
+  assert.match(lines[1], /ATTRS\{bInterfaceNumber\}=="02"/)
+  assert.equal(lines[1].includes('idVendor'), false)
+  assert.match(lines[1], /MODE="0660"/)
+  assert.match(lines[1], /GROUP="plugdev"/)
+  assert.match(lines[1], /TAG\+="uaccess"/)
+
+  // A descriptor without a USB interface number keeps the rule device-wide.
+  const wholeDevice = buildUdevRuleLines([{ vendorId: 0x046d, productId: 0xc35b }])
+  assert.equal(wholeDevice.length, 2)
+  assert.equal(wholeDevice[1].includes('bInterfaceNumber'), false)
+  // An unsafe group name falls back to plugdev instead of injecting rule syntax.
+  assert.match(buildUdevRuleLines([logitech], { group: 'x"y' })[1], /GROUP="plugdev"/)
+
+  const script = buildUdevInstallScript([logitech])
+  assert.match(script, /sudo tee \/etc\/udev\/rules\.d\/70-dsh-aura\.rules/)
+  assert.match(script, /udevadm control --reload-rules/)
+  assert.equal(script.match(/udevadm trigger --subsystem-match=hidraw --action=change/g).length, 2)
+  assert.match(script, /udevadm settle/)
+  assert.match(script, /ls -l \/dev\/hidraw\*/)
+  assert.equal(buildUdevInstallScript([]), '')
+})
+
+test('Linux udev hint is built only for permission-blocked Linux snapshots', () => {
+  const blocked = {
+    lastErrorCode: 'permission-denied',
+    permissionBlocked: [{ descriptor: { vendorId: 0x046d, productId: 0xc35b, interfaceNumber: 2 } }],
+  }
+  const hint = buildLinuxUdevHint(blocked, 'linux')
+  assert.ok(hint)
+  assert.match(hint.command, /sudo tee \/etc\/udev\/rules\.d\/70-dsh-aura\.rules/)
+  assert.match(hint.command, /046d/)
+  assert.equal(buildLinuxUdevHint(blocked, 'darwin'), null)
+  assert.equal(buildLinuxUdevHint({ ...blocked, lastErrorCode: 'hid-error' }, 'linux'), null)
+  assert.equal(buildLinuxUdevHint({ ...blocked, permissionBlocked: [] }, 'linux'), null)
+  assert.equal(buildLinuxUdevHint(null, 'linux'), null)
+})
+
+test('permission-denied classification matches hidraw and macOS-style messages', () => {
+  assert.equal(isPermissionDeniedError(new Error("Failed to open a device with path '/dev/hidraw4': Permission denied")), true)
+  assert.equal(isPermissionDeniedError(new Error('EACCES: permission denied, open /dev/hidraw4')), true)
+  assert.equal(isPermissionDeniedError(new Error('Operation not permitted')), true)
+  assert.equal(isPermissionDeniedError(new Error('device already open')), false)
+  assert.equal(isPermissionDeniedError(new Error('MelGeek wireless ACK timeout for command 0x85')), false)
+  assert.equal(isPermissionDeniedError(null), false)
 })
 
 test('MelGeek 0x0F packet framing, chunking (201 lamps -> 12 packets), and wireless ACK parser', () => {
@@ -712,10 +777,12 @@ test('prewarm owns the device before a flash preview even without an idle hold',
     await controller.configure({ enabled: true, zones: ['ambient'], brightness: 80, colorMode: 'state', motion: 'steady', idleHoldMs: 0 })
     await controller.scanNow()
     assert.equal(controller.snapshot().connected, false)
+    // The idle scan probes access once (open + close); prewarm then acquires.
+    assert.equal(opens, 1)
 
     await controller.prewarm()
     assert.equal(controller.snapshot().connected, true)
-    assert.equal(opens, 1)
+    assert.equal(opens, 2)
 
     // The preview now starts with a warm handle instead of acquiring during
     // the (shorter than takeover) flash.
@@ -1205,6 +1272,95 @@ test('release waits for an in-flight HID write instead of overlapping it', async
   }
 })
 
+test('permission denied is classified, keeps the device visible, and clears after the udev rule lands', async () => {
+  const desc = {
+    vendorId: 0x046d,
+    productId: 0xc35b,
+    productName: 'PRO X RAPID',
+    usagePage: 0xff00,
+    usage: 0x01,
+    interfaceNumber: 2,
+  }
+  const state = { deny: true }
+  const driver = {
+    id: 'permission-probe',
+    displayName: 'Permission probe',
+    filters: [],
+    capabilities: { zones: ['ambient'], color: true, layout: 'area', motions: ['steady'], maxFps: 60, keepAliveMs: null },
+    presentation: null,
+    match: () => true,
+    getLamps: () => [{ id: 0, u: 0.5, v: 0.5 }],
+    async acquire() { return {} },
+    async render() {},
+    async release() {},
+  }
+  const controller = new AuraController({
+    registry: new DriverRegistry([driver]),
+    discoverPorts: async () => [{
+      key: 'mock:permission',
+      descriptor: desc,
+      open: async () => {
+        if (state.deny) throw new Error("Failed to open a device with path '/dev/hidraw4': Permission denied")
+        return { info: desc, async close() {} }
+      },
+    }],
+    scheduleInterval(fn, ms) {
+      const id = setInterval(fn, ms)
+      id.unref?.()
+      return () => clearInterval(id)
+    },
+  })
+  try {
+    await controller.configure({ enabled: true, zones: ['ambient'], colorMode: 'state', motion: 'steady', idleHoldMs: 0 })
+
+    // Startup/idle scan probes access, so a permission failure surfaces before
+    // the first takeover attempt instead of looking like a healthy idle device.
+    await controller.scanNow()
+    await new Promise(resolve => setTimeout(resolve, 40))
+    const idleBlocked = controller.snapshot()
+    assert.equal(idleBlocked.connected, false)
+    assert.equal(idleBlocked.detected, true)
+    assert.equal(idleBlocked.lastErrorCode, 'permission-denied')
+    assert.equal(idleBlocked.permissionBlocked.length, 1)
+
+    controller.setProgram(makeProgram({ base: 'blue' }))
+    await new Promise(resolve => setTimeout(resolve, 80))
+
+    const blocked = controller.snapshot()
+    assert.equal(blocked.connected, false)
+    assert.equal(blocked.detected, true)
+    assert.equal(blocked.lastErrorCode, 'permission-denied')
+    assert.match(blocked.lastError, /permission denied/i)
+    assert.equal(blocked.permissionBlocked.length, 1)
+    assert.equal(blocked.permissionBlocked[0].descriptor.vendorId, 0x046d)
+    assert.equal(blocked.permissionBlocked[0].descriptor.productId, 0xc35b)
+    assert.equal(blocked.permissionBlocked[0].descriptor.interfaceNumber, 2)
+    // The Host turns exactly this payload into the Settings udev hint.
+    assert.match(buildUdevRuleLines(blocked.permissionBlocked.map(entry => entry.descriptor))[0], /046d/)
+
+    state.deny = false
+    // Idle program: no takeover attempt, but an explicit rescan must still
+    // probe the blocked node and clear the hint once access is fixed.
+    controller.setProgram(createProgram(Date.now()))
+    await controller.scanNow()
+    await new Promise(resolve => setTimeout(resolve, 60))
+    const probed = controller.snapshot()
+    assert.equal(probed.connected, false)
+    assert.equal(probed.lastErrorCode, null)
+    assert.equal(probed.permissionBlocked.length, 0)
+
+    // A live program then acquires as usual.
+    controller.setProgram(makeProgram({ base: 'blue' }))
+    await new Promise(resolve => setTimeout(resolve, 80))
+    const healed = controller.snapshot()
+    assert.equal(healed.connected, true)
+    assert.equal(healed.lastErrorCode, null)
+    assert.equal(healed.permissionBlocked.length, 0)
+  } finally {
+    await controller.dispose()
+  }
+})
+
 function createHostMock(entryId, editor, cleanups) {
   const refs = { route: null, tool: null }
   const handlers = new Map()
@@ -1291,6 +1447,19 @@ test('Host plugin registers route + aura_control tool, normalizes mode config, a
   assert.ok(getJson.drivers.find(d => d.id === 'melgeek-made90').capabilities.motions.includes('flow'))
   assert.equal(getJson.persist.dirty, false)
   assert.equal(getJson.persist.error, null)
+
+  // aura_control status render must surface the Linux udev hint instead of
+  // leaving the failure as a bare "Permission denied".
+  const rendered = refs.tool.output.render({}, {
+    ok: true,
+    activeTransport: 'host',
+    host: {
+      devices: [],
+      lastErrorCode: 'permission-denied',
+      udev: { command: 'sudo tee /etc/udev/rules.d/70-dsh-aura.rules >/dev/null <<\'EOF\'' },
+    },
+  })
+  assert.match(rendered[0].text, /permission denied: install the udev rule/)
 
   const cfgRes = await refs.tool.execute({ action: 'configure', colorMode: 'state', motion: 'flow', blinkScale: 1.5 })
   assert.equal(cfgRes.config.colorMode, 'state')

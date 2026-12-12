@@ -2,6 +2,7 @@
  * AuraController: owns Raw HID sinks, renders a LightingProgram per device
  * (colorMode x motion), and schedules steady vs animated frame rates.
  */
+import { isPermissionDeniedError } from './hid-access.js'
 import {
   BASE_CROSSFADE_MS,
   TONE_TO_STATE,
@@ -98,6 +99,34 @@ function describeHidError(err, descriptor) {
   return raw
 }
 
+function formatUsbId(descriptor) {
+  const vendor = (descriptor?.vendorId ?? 0).toString(16).padStart(4, '0')
+  const product = (descriptor?.productId ?? 0).toString(16).padStart(4, '0')
+  return `${vendor}:${product}`
+}
+
+function describePermissionFailure(displayName, descriptor) {
+  return `${displayName} (${formatUsbId(descriptor)}) is present but this user `
+    + 'cannot open its HID node (permission denied). Rescan after granting access.'
+}
+
+/** Snapshot-friendly record of a supported device that could not be opened. */
+function blockedDeviceEntry({ candidate, driver }) {
+  const descriptor = candidate.descriptor
+  return {
+    key: candidate.key,
+    displayName: driver.displayName,
+    descriptor: {
+      vendorId: descriptor.vendorId,
+      productId: descriptor.productId,
+      interfaceNumber: descriptor.interfaceNumber,
+      usagePage: descriptor.usagePage,
+      usage: descriptor.usage,
+      productName: descriptor.productName,
+    },
+  }
+}
+
 export class AuraController {
   /**
    * @param {object} options
@@ -156,6 +185,10 @@ export class AuraController {
     this.disposed = false
     this.lastError = null
     this.lastErrorDetail = null
+    /** Machine-readable failure class: 'permission-denied' | 'hid-error' | null. */
+    this.lastErrorCode = null
+    /** Supported devices whose hidraw node could not be opened (udev hint input). */
+    this.permissionBlocked = []
   }
 
   _optionsForSink(sink) {
@@ -275,6 +308,8 @@ export class AuraController {
       },
       lastError: this.lastError,
       lastErrorDetail: this.lastErrorDetail,
+      lastErrorCode: this.lastErrorCode,
+      permissionBlocked: this.permissionBlocked,
     }
   }
 
@@ -295,6 +330,7 @@ export class AuraController {
       this.vendorYield = null
       this.vendorYieldUntilMs = 0
       this.prewarmUntilMs = 0
+      this._clearPermissionFailure()
       await this.releaseAll()
       this._notify()
       return
@@ -512,15 +548,26 @@ export class AuraController {
     }
 
     const detectedChanged = JSON.stringify(nextDetected) !== JSON.stringify(this.detectedDevices)
+    const previouslyDetected = this.detectedDevices
     this.detectedDevices = nextDetected
     if (nextDetected.length === 0) {
       this.vendorYield = null
       this.vendorYieldUntilMs = 0
+      this._clearPermissionFailure()
     }
 
     const currentKeys = new Set(matchedPairs.map(pair => pair.candidate.key))
+    const ownsHardware = this.shouldOwnHardware()
     let sinksChanged = false
-    if (this.shouldOwnHardware()) {
+
+    // An idle scan never takes over, so prove access explicitly or a root-only
+    // node stays invisible until the first turn and a fixed rule keeps a stale
+    // hint.  The takeover loop below handles the busy case on its own.
+    const permissionChanged = ownsHardware
+      ? false
+      : await this._probeIdleAccess(matchedPairs, previouslyDetected)
+
+    if (ownsHardware) {
       for (const { candidate, driver, lamps, identity } of matchedPairs) {
         const duplicate = [...this.sinks.entries()].find(([oldKey, sink]) =>
           sink.identity === identity &&
@@ -579,6 +626,8 @@ export class AuraController {
           })
           this.lastError = null
           this.lastErrorDetail = null
+          this.lastErrorCode = null
+          this.permissionBlocked = []
           sinksChanged = true
         } catch (err) {
           // A failed handshake must not keep the opened handle: on macOS a leaked
@@ -587,7 +636,18 @@ export class AuraController {
           if (port) {
             try { await port.close() } catch { /* already closed */ }
           }
-          this.lastError = describeHidError(err, candidate.descriptor)
+          const permissionDenied = isPermissionDeniedError(err)
+          if (permissionDenied) {
+            const blocked = blockedDeviceEntry({ candidate, driver })
+            if (!this.permissionBlocked.some(entry => entry.key === blocked.key)) {
+              this.permissionBlocked.push(blocked)
+            }
+            this.lastErrorCode = 'permission-denied'
+            this.lastError = describePermissionFailure(driver.displayName, candidate.descriptor)
+          } else {
+            this.lastErrorCode = 'hid-error'
+            this.lastError = describeHidError(err, candidate.descriptor)
+          }
           this.lastErrorDetail = err instanceof Error ? err.message : String(err)
           this._notify()
         }
@@ -597,9 +657,63 @@ export class AuraController {
     if (sinksChanged) {
       this._reconcileLoop()
     }
-    if (detectedChanged || sinksChanged) {
+    if (detectedChanged || sinksChanged || permissionChanged) {
       this._notify()
     }
+  }
+
+  /** Drop a stale udev hint without disturbing an unrelated HID error. */
+  _clearPermissionFailure() {
+    this.permissionBlocked = []
+    if (this.lastErrorCode !== 'permission-denied') return
+    this.lastError = null
+    this.lastErrorDetail = null
+    this.lastErrorCode = null
+  }
+
+  /**
+   * Idle scans never take over, so probe newly detected and previously blocked
+   * devices with a cheap open/close: a root-only hidraw node then surfaces
+   * before the first turn, and a fixed rule clears the hint on rescan.
+   * @returns {Promise<boolean>} true when the blocked set changed
+   */
+  async _probeIdleAccess(matchedPairs, previouslyDetected) {
+    const pairsByKey = new Map(matchedPairs.map(pair => [pair.candidate.key, pair]))
+    const seenBefore = new Set(previouslyDetected.map(device => device.key))
+    const targets = new Map()
+    for (const pair of matchedPairs) {
+      if (!seenBefore.has(pair.candidate.key)) targets.set(pair.candidate.key, pair)
+    }
+    for (const blocked of this.permissionBlocked) {
+      const pair = pairsByKey.get(blocked.key)
+      if (pair) targets.set(blocked.key, pair)
+    }
+    if (targets.size === 0) return false
+
+    const blockedNow = []
+    for (const pair of targets.values()) {
+      try {
+        const port = await pair.candidate.open()
+        await port.close()
+      } catch (error) {
+        if (isPermissionDeniedError(error)) blockedNow.push(blockedDeviceEntry(pair))
+      }
+    }
+    const before = this.permissionBlocked.map(entry => entry.key).sort().join(',')
+    const after = blockedNow.map(entry => entry.key).sort().join(',')
+    if (before === after) return false
+
+    this.permissionBlocked = blockedNow
+    if (blockedNow.length === 0) {
+      this._clearPermissionFailure()
+    } else {
+      this.lastErrorCode = 'permission-denied'
+      this.lastError = describePermissionFailure(
+        blockedNow[0].displayName,
+        blockedNow[0].descriptor,
+      )
+    }
+    return true
   }
 
   async _tick() {

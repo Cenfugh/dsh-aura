@@ -4,7 +4,13 @@
  * Verifies device enumeration, takeover/ACK handshake, spatial shader waves on the
  * top ambient lightbar (`zones: ['ambient']`), and clean release back to onboard firmware.
  */
-import { AuraController, createDefaultDriverRegistry, createProgram } from '../src/core/index.js'
+import {
+  AuraController,
+  buildUdevInstallScript,
+  createDefaultDriverRegistry,
+  createProgram,
+  isPermissionDeniedError,
+} from '../src/core/index.js'
 import { discoverNodeHidPorts, isNodeHidAvailable } from '../src/host/node-hid-port.js'
 
 function hex4(n) {
@@ -56,7 +62,30 @@ async function run() {
     return
   }
 
-  if (doctorOnly) return
+  // Enumeration goes through libudev and succeeds even when the hidraw node is
+  // root-only, so prove the current user can actually open the vendor collection
+  // and explain the one-time udev step when it cannot.
+  let unusable = false
+  for (const { port, driver } of matched) {
+    try {
+      const opened = await port.open()
+      await opened.close()
+      console.log(`  [OK]   ${driver.displayName} is openable by this user`)
+    } catch (err) {
+      if (isPermissionDeniedError(err)) {
+        unusable = true
+        process.exitCode = 1
+        console.log('\n  [FAIL] Permission denied — this user cannot open the HID node.')
+        console.log('         Install this udev rule once, then re-run the doctor:\n')
+        console.log(buildUdevInstallScript([port.descriptor]))
+        console.log('\n         (or run: npm run udev -- --install)\n')
+      } else {
+        console.log(`  [WARN] ${driver.displayName} open failed: ${err instanceof Error ? err.message : String(err)}`)
+      }
+    }
+  }
+
+  if (doctorOnly || unusable) return
 
   console.log('\nStarting live smoke sequence (top ambient zone only)...')
   const controller = new AuraController({
