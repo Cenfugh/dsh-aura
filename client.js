@@ -311,7 +311,12 @@ function programFromSnapshot(snapshot, nowMs, previous = null) {
     flash,
     ending,
     pending: Boolean(snapshot?.pending),
-    working: Boolean(snapshot?.working)
+    working: Boolean(snapshot?.working),
+    // The Host's Settings/agent preview is an overlay on top of the live state,
+    // but a WebHID browser controller only ever sees this snapshot.  Carrying
+    // the flag lets its drivers know the colour is a short-lived test play
+    // (firmware-effect devices then skip their colour debounce).
+    preview: Boolean(snapshot?.preview)
   };
 }
 function baseTransitionActive(program, nowMs) {
@@ -871,13 +876,17 @@ var AuraController = class {
     });
     return { ...resolved, brightness: this.config.brightness, lampCount: 201 };
   }
+  /** True while the controller's own preview overlay is still playing. */
+  _previewActive(nowMs) {
+    return Boolean(this.previewProgram && nowMs < this.previewUntilMs);
+  }
   _effectiveProgram(nowMs = Date.now()) {
     if (this.previewRetireProgram) {
       if (nowMs < this.previewRetireUntilMs) return this.previewRetireProgram;
       this.previewRetireProgram = null;
       this.previewRetireUntilMs = 0;
     }
-    if (this.previewProgram && nowMs < this.previewUntilMs) {
+    if (this._previewActive(nowMs)) {
       const options = this._primaryOptions();
       if (programIsLive(this.previewProgram, nowMs, options)) {
         return this.previewProgram;
@@ -916,6 +925,7 @@ var AuraController = class {
     const now = Date.now();
     const program = this._effectiveProgram(now);
     const options = this._primaryOptions();
+    const previewActive = this._previewActive(now);
     const activeDevices = Array.from(this.sinks.values(), (sink) => {
       const resolved = this._optionsForSink(sink);
       const toneKey = program?.base ? TONE_TO_STATE[program.base] : null;
@@ -949,7 +959,12 @@ var AuraController = class {
       vendorYielded: Boolean(this.vendorYield),
       devices,
       renderIntervalMs: this.currentIntervalMs,
-      lighting: snapshotFromProgram(program, now),
+      lighting: {
+        ...snapshotFromProgram(program, now),
+        // A remote browser controller has no preview overlay of its own: it
+        // replays the Host's effective program, so the flag must travel with it.
+        preview: previewActive
+      },
       activeState: {
         kind: semanticKindFromProgram(program, now, options),
         base: program?.base ?? null,
@@ -1363,7 +1378,7 @@ var AuraController = class {
     );
     const renderOptions = {
       ...options,
-      preview: Boolean(this.previewProgram && nowMs < this.previewUntilMs),
+      preview: this._previewActive(nowMs) || Boolean(program?.preview),
       flash: flashActive ? flashKind : null,
       flashId: flashActive ? program.flash.id : null,
       flowPhase,
@@ -3384,6 +3399,7 @@ var TROUGH_WINDOW_MS = 80;
 var RELEASE_FLUSH_MS = 200;
 var PREVIEW_MAX_PERIOD_MS = 1500;
 var COLOR_QUANTIZATION = 16;
+var COLOR_STABILITY_TOLERANCE = 12;
 var HIDPP_PROFILE_DIR_ADDR = 0;
 var HIDPP_PROFILE_DIR_SIZE = 56;
 var HIDPP_PROFILE_FN_LOAD = 8;
@@ -3658,14 +3674,30 @@ function untilTrough(session, nowMs) {
   const phase = (elapsed % session.breathingPeriod + session.breathingPeriod) % session.breathingPeriod;
   return phase < 1 ? 0 : session.breathingPeriod - phase;
 }
-async function commitEffect(session, args, key, motion, effectPeriod) {
+function colorNear(a, b) {
+  if (!a || !b) return false;
+  return Math.max(
+    Math.abs(a.r - b.r),
+    Math.abs(a.g - b.g),
+    Math.abs(a.b - b.b)
+  ) <= COLOR_STABILITY_TOLERANCE;
+}
+function clearPending(session) {
+  session.pendingKey = null;
+  session.pendingArgs = null;
+  session.pendingShape = null;
+  session.pendingColor = null;
+  session.pendingSince = 0;
+}
+async function commitEffect(session, args, key, motion, effectPeriod, shape = null, color = null) {
   await request(session, HIDPP_LONG_REPORT_ID, session.featureIndex, HIDPP_FN_SET_EFFECT, args);
   session.lastEffect = key;
   session.lastMotion = motion;
+  session.lastShape = shape;
+  session.lastColor = color;
   session.breathingSetAt = Date.now();
   session.breathingPeriod = effectPeriod;
-  session.pendingKey = null;
-  session.pendingArgs = null;
+  clearPending(session);
 }
 async function writeStaticAndWait(session, r, g, b) {
   const args = staticEffectArgs(session.staticEffectIndex, r, g, b);
@@ -3858,11 +3890,15 @@ function createLogitechHidppDriver() {
         breathingIndex: -1,
         lastEffect: null,
         lastMotion: null,
+        lastShape: null,
+        lastColor: null,
         flashId: null,
         breathingSetAt: 0,
         breathingPeriod: 0,
         pendingKey: null,
         pendingArgs: null,
+        pendingShape: null,
+        pendingColor: null,
         pendingSince: 0,
         previous: { control: 0, events: 0 },
         vendorProfile: null
@@ -3958,6 +3994,7 @@ function createLogitechHidppDriver() {
       session.flashId = null;
       let key;
       let args;
+      let shape;
       let effectPeriod = 0;
       if (motion === "steady" || session.breathingIndex < 0) {
         const scale = brightness / 100;
@@ -3966,6 +4003,7 @@ function createLogitechHidppDriver() {
         const b = Math.round(qb * scale);
         args = staticEffectArgs(session.staticEffectIndex, r, g, b);
         key = `steady:${r},${g},${b}`;
+        shape = `steady:${scale}`;
       } else {
         const rawScale = Number(options.scales?.breathScale);
         const scale = Math.max(0.5, Math.min(2, Number.isFinite(rawScale) ? rawScale : 1));
@@ -3982,20 +4020,26 @@ function createLogitechHidppDriver() {
         );
         effectPeriod = period;
         key = `breath:${qr},${qg},${qb}:${period}:${intensity}`;
+        shape = `breath:${period}:${intensity}`;
       }
       if (session.lastEffect === key) {
-        session.pendingKey = null;
-        session.pendingArgs = null;
+        clearPending(session);
+        return;
+      }
+      const sameEffect = session.lastShape === shape && colorNear(normalized, session.lastColor);
+      if (sameEffect) {
+        session.lastEffect = key;
+        clearPending(session);
         return;
       }
       const now = Date.now();
       const modeChanged = session.lastMotion !== null && session.lastMotion !== motion;
       if (options.preview && options.flash === "complete") {
-        await commitEffect(session, args, key, motion, effectPeriod);
+        await commitEffect(session, args, key, motion, effectPeriod, shape, normalized);
         return;
       }
       if (session.lastEffect === null || modeChanged) {
-        await commitEffect(session, args, key, motion, effectPeriod);
+        await commitEffect(session, args, key, motion, effectPeriod, shape, normalized);
         return;
       }
       if (options.preview) {
@@ -4003,21 +4047,26 @@ function createLogitechHidppDriver() {
           session.pendingArgs = args;
           return;
         }
-        await commitEffect(session, args, key, motion, effectPeriod);
+        await commitEffect(session, args, key, motion, effectPeriod, shape, normalized);
         return;
       }
       if (session.pendingKey !== key) {
+        const pendingMatches = session.pendingShape === shape && colorNear(normalized, session.pendingColor);
         session.pendingKey = key;
         session.pendingArgs = args;
-        session.pendingSince = now;
-        return;
+        session.pendingShape = shape;
+        session.pendingColor = normalized;
+        if (!pendingMatches) {
+          session.pendingSince = now;
+          return;
+        }
       }
       if (now - session.pendingSince < EFFECT_DEBOUNCE_MS) return;
       if (motion === "breath" && session.lastMotion === "breath" && untilTrough(session, now) > TROUGH_WINDOW_MS) {
         session.pendingArgs = args;
         return;
       }
-      await commitEffect(session, args, key, motion, effectPeriod);
+      await commitEffect(session, args, key, motion, effectPeriod, shape, normalized);
     },
     async release(session) {
       if (!session) return;

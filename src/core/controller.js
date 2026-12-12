@@ -216,6 +216,11 @@ export class AuraController {
     return { ...resolved, brightness: this.config.brightness, lampCount: 201 }
   }
 
+  /** True while the controller's own preview overlay is still playing. */
+  _previewActive(nowMs) {
+    return Boolean(this.previewProgram && nowMs < this.previewUntilMs)
+  }
+
   _effectiveProgram(nowMs = Date.now()) {
     // A preview that was just stopped/expired keeps one more short program that
     // crossfades from the preview colour back to the live state (or to black),
@@ -225,7 +230,7 @@ export class AuraController {
       this.previewRetireProgram = null
       this.previewRetireUntilMs = 0
     }
-    if (this.previewProgram && nowMs < this.previewUntilMs) {
+    if (this._previewActive(nowMs)) {
       const options = this._primaryOptions()
       if (programIsLive(this.previewProgram, nowMs, options)) {
         return this.previewProgram
@@ -266,6 +271,7 @@ export class AuraController {
     const now = Date.now()
     const program = this._effectiveProgram(now)
     const options = this._primaryOptions()
+    const previewActive = this._previewActive(now)
     const activeDevices = Array.from(this.sinks.values(), sink => {
       const resolved = this._optionsForSink(sink)
       const toneKey = program?.base ? TONE_TO_STATE[program.base] : null
@@ -299,7 +305,12 @@ export class AuraController {
       vendorYielded: Boolean(this.vendorYield),
       devices,
       renderIntervalMs: this.currentIntervalMs,
-      lighting: snapshotFromProgram(program, now),
+      lighting: {
+        ...snapshotFromProgram(program, now),
+        // A remote browser controller has no preview overlay of its own: it
+        // replays the Host's effective program, so the flag must travel with it.
+        preview: previewActive,
+      },
       activeState: {
         kind: semanticKindFromProgram(program, now, options),
         base: program?.base ?? null,
@@ -770,7 +781,7 @@ export class AuraController {
     )
     const renderOptions = {
       ...options,
-      preview: Boolean(this.previewProgram && nowMs < this.previewUntilMs),
+      preview: this._previewActive(nowMs) || Boolean(program?.preview),
       flash: flashActive ? flashKind : null,
       flashId: flashActive ? program.flash.id : null,
       flowPhase,

@@ -14,7 +14,7 @@ export const COLOR_MODES = Object.freeze(['single', 'state'])
 export const MOTIONS = Object.freeze(['steady', 'breath', 'flow'])
 export const BASE_STATES = Object.freeze(['streaming', 'tooling', 'orchestrating', 'pending'])
 export const PROGRAM_VERSION = 3
-export const LIGHTING_REVISION = '0.2.4-wake-v18'
+export const LIGHTING_REVISION = '0.2.4-wake-v19'
 
 export const TONES = Object.freeze({
   blue: Object.freeze({ hex: '#2F7BFF', rgb: Object.freeze([47, 123, 255]) }),
@@ -309,6 +309,11 @@ export function programFromSnapshot(snapshot, nowMs, previous = null) {
     ending,
     pending: Boolean(snapshot?.pending),
     working: Boolean(snapshot?.working),
+    // The Host's Settings/agent preview is an overlay on top of the live state,
+    // but a WebHID browser controller only ever sees this snapshot.  Carrying
+    // the flag lets its drivers know the colour is a short-lived test play
+    // (firmware-effect devices then skip their colour debounce).
+    preview: Boolean(snapshot?.preview),
   }
 }
 

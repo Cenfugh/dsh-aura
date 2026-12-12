@@ -2408,6 +2408,114 @@ test('Logitech driver paints error/attention flashes immediately despite breathi
   await driver.release(session)
 })
 
+test('Logitech driver keeps a colour stable while the PWM level wobbles its bucket', async () => {
+  const descriptor = {
+    vendorId: 0x046d,
+    productId: 0xc35b,
+    productName: 'PRO X RAPID',
+    usagePage: 0xff00,
+    usage: 0x01,
+    interfaceNumber: 2,
+  }
+  const driver = createDefaultDriverRegistry().resolveDriver(descriptor)
+  const port = new MockHidppPort()
+  const session = await driver.acquire(port, new Set(['ambient']))
+  const opts = { motion: 'breath', brightness: 75, scales: { breathScale: 1 } }
+
+  await driver.render(session, new Uint8Array([47, 123, 255]), opts)
+  assert.equal(port.effectWrites.length, 2)
+
+  // Purple normalises to (173, 88, 255).  A one-byte PWM rounding shift moves
+  // the green ratio to 87, which crosses the 16-step quantisation boundary
+  // (bucket 96 -> 80).  Over the real breathing sweep this flips every frame,
+  // so the old exact-key debounce never completed and the keyboard stayed blue.
+  await driver.render(session, new Uint8Array([168, 85, 247]), opts)
+  assert.equal(port.effectWrites.length, 2)
+  assert.equal(session.pendingKey, 'breath:176,96,255:3000:75')
+
+  // Pretend the colour has been stable for longer than the debounce and is at
+  // the trough; the next jittered frame must commit instead of restarting.
+  session.pendingSince = Date.now() - 400
+  session.breathingSetAt = Date.now() - session.breathingPeriod + 20
+  await driver.render(session, new Uint8Array([168, 84, 247]), opts)
+  assert.equal(port.effectWrites.length, 3)
+  assert.deepEqual(port.effectWrites[2].slice(2, 5), [176, 80, 255])
+
+  // A later wobble back into the other bucket is the same effect, so it must
+  // not rewrite 0x8071 (that would restart the firmware breathing every cycle).
+  await driver.render(session, new Uint8Array([168, 85, 247]), opts)
+  assert.equal(port.effectWrites.length, 3)
+  assert.equal(session.lastEffect, 'breath:176,96,255:3000:75')
+  assert.equal(session.pendingKey, null)
+
+  // A genuinely different state colour still resets the stability window.
+  await driver.render(session, new Uint8Array([44, 242, 140]), opts)
+  assert.equal(port.effectWrites.length, 3)
+  assert.equal(session.pendingKey, 'breath:48,255,144:3000:75')
+  assert.equal(session.pendingShape, 'breath:3000:75')
+
+  await driver.release(session)
+})
+
+test('WebHID program snapshots carry the Host preview flag to the driver', async () => {
+  const descriptor = {
+    vendorId: 0x046d,
+    productId: 0xc35b,
+    productName: 'PRO X RAPID',
+    usagePage: 0xff00,
+    usage: 0x01,
+    interfaceNumber: 2,
+  }
+  const registry = createDefaultDriverRegistry()
+  const run = async (preview) => {
+    const port = new MockHidppPort()
+    const controller = new AuraController({
+      registry,
+      discoverPorts: async () => [{ key: 'fake', descriptor, async open() { return port } }],
+      scheduleInterval: (fn, ms) => { const t = setInterval(fn, ms); return () => clearInterval(t) },
+    })
+    try {
+      await controller.configure({ enabled: true, zones: ['ambient'], brightness: 75, fps: 45, colorMode: 'auto', motion: 'auto' })
+      controller.setProgramFromSnapshot({ version: 3, base: 'purple', preview })
+      await new Promise(resolve => setTimeout(resolve, 300))
+      const breath = port.effectWrites.find(entry => entry[1] === 2)
+      assert.ok(breath, 'expected a breathing effect write')
+      return (breath[5] << 8) | breath[6]
+    } finally {
+      await controller.dispose()
+    }
+  }
+
+  // A WebHID controller only sees the Host's effective program; the preview
+  // flag makes the firmware driver use the short preview period and skip the
+  // colour-stability debounce, exactly like the local node-hid channel.
+  assert.equal(await run(true), 1500)
+  assert.equal(await run(false), 3000)
+})
+
+test('AuraController exposes the preview flag on the lighting snapshot', async () => {
+  const controller = new AuraController({
+    registry: createDefaultDriverRegistry(),
+    discoverPorts: async () => [],
+    scheduleInterval: (fn, ms) => { const t = setInterval(fn, ms); return () => clearInterval(t) },
+  })
+  try {
+    await controller.configure({ enabled: true })
+    controller.setProgram({ ...createProgram(Date.now()), base: 'blue', baseChangedAtMs: Date.now(), working: true })
+    assert.equal(controller.snapshot().lighting.preview, false)
+    controller.preview('orchestrating', 5000)
+    const during = controller.snapshot().lighting
+    assert.equal(during.base, 'purple')
+    assert.equal(during.preview, true)
+    assert.equal(programFromSnapshot(during, Date.now()).preview, true)
+    controller.clearPreview()
+    assert.equal(controller.snapshot().lighting.preview, false)
+    assert.equal(programFromSnapshot(controller.snapshot().lighting, Date.now()).preview, false)
+  } finally {
+    await controller.dispose()
+  }
+})
+
 let passed = 0
 for (const s of suites) {
   try {

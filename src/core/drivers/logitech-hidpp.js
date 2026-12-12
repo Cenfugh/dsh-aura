@@ -66,6 +66,12 @@ const TROUGH_WINDOW_MS = 80
 const RELEASE_FLUSH_MS = 200
 const PREVIEW_MAX_PERIOD_MS = 1500
 const COLOR_QUANTIZATION = 16
+/** Two normalised colours closer than this are the same firmware effect.
+ *  The renderer scales the buffer by the breathing/flow level, so the integer
+ *  PWM bytes (and therefore the normalised ratio) wobble by a byte or two from
+ *  frame to frame.  Treating that wobble as a colour change would restart the
+ *  debounce forever and the keyboard would never leave the previous colour. */
+const COLOR_STABILITY_TOLERANCE = 12
 /** G PRO X TKL RAPID user profile directory: 5 entries, 56 bytes. */
 export const HIDPP_PROFILE_DIR_ADDR = 0x0000
 export const HIDPP_PROFILE_DIR_SIZE = 56
@@ -411,14 +417,32 @@ function untilTrough(session, nowMs) {
   return phase < 1 ? 0 : session.breathingPeriod - phase
 }
 
-async function commitEffect(session, args, key, motion, effectPeriod) {
+function colorNear(a, b) {
+  if (!a || !b) return false
+  return Math.max(
+    Math.abs(a.r - b.r),
+    Math.abs(a.g - b.g),
+    Math.abs(a.b - b.b),
+  ) <= COLOR_STABILITY_TOLERANCE
+}
+
+function clearPending(session) {
+  session.pendingKey = null
+  session.pendingArgs = null
+  session.pendingShape = null
+  session.pendingColor = null
+  session.pendingSince = 0
+}
+
+async function commitEffect(session, args, key, motion, effectPeriod, shape = null, color = null) {
   await request(session, HIDPP_LONG_REPORT_ID, session.featureIndex, HIDPP_FN_SET_EFFECT, args)
   session.lastEffect = key
   session.lastMotion = motion
+  session.lastShape = shape
+  session.lastColor = color
   session.breathingSetAt = Date.now()
   session.breathingPeriod = effectPeriod
-  session.pendingKey = null
-  session.pendingArgs = null
+  clearPending(session)
 }
 
 /** Static frame with a matching ACK read, used by acquire/release. */
@@ -539,11 +563,15 @@ export function createLogitechHidppDriver() {
         breathingIndex: -1,
         lastEffect: null,
         lastMotion: null,
+        lastShape: null,
+        lastColor: null,
         flashId: null,
         breathingSetAt: 0,
         breathingPeriod: 0,
         pendingKey: null,
         pendingArgs: null,
+        pendingShape: null,
+        pendingColor: null,
         pendingSince: 0,
         previous: { control: 0, events: 0 },
         vendorProfile: null,
@@ -658,6 +686,7 @@ export function createLogitechHidppDriver() {
 
       let key
       let args
+      let shape
       let effectPeriod = 0
       if (motion === 'steady' || session.breathingIndex < 0) {
         const scale = brightness / 100
@@ -666,6 +695,9 @@ export function createLogitechHidppDriver() {
         const b = Math.round(qb * scale)
         args = staticEffectArgs(session.staticEffectIndex, r, g, b)
         key = `steady:${r},${g},${b}`
+        // Brightness is baked into the written static colour, so it belongs to
+        // the stable "shape" instead of being smoothed away as colour noise.
+        shape = `steady:${scale}`
       } else {
         const rawScale = Number(options.scales?.breathScale)
         const scale = Math.max(0.5, Math.min(2, Number.isFinite(rawScale) ? rawScale : 1))
@@ -684,11 +716,24 @@ export function createLogitechHidppDriver() {
         )
         effectPeriod = period
         key = `breath:${qr},${qg},${qb}:${period}:${intensity}`
+        shape = `breath:${period}:${intensity}`
       }
 
       if (session.lastEffect === key) {
-        session.pendingKey = null
-        session.pendingArgs = null
+        clearPending(session)
+        return
+      }
+
+      // The normalised colour can wobble by a byte or two while the renderer
+      // sweeps the breathing level, which flips the quantised key between two
+      // adjacent buckets every frame.  Treat such a near-equal colour as the
+      // same effect: adopt the latest key without rewriting 0x8071 (which would
+      // restart the firmware effect) and without resetting the debounce.
+      const sameEffect = session.lastShape === shape
+        && colorNear(normalized, session.lastColor)
+      if (sameEffect) {
+        session.lastEffect = key
+        clearPending(session)
         return
       }
 
@@ -698,12 +743,12 @@ export function createLogitechHidppDriver() {
       // Completed preview flashes are short: write immediately so the preview
       // cannot end before the colour reaches the wire.
       if (options.preview && options.flash === 'complete') {
-        await commitEffect(session, args, key, motion, effectPeriod)
+        await commitEffect(session, args, key, motion, effectPeriod, shape, normalized)
         return
       }
 
       if (session.lastEffect === null || modeChanged) {
-        await commitEffect(session, args, key, motion, effectPeriod)
+        await commitEffect(session, args, key, motion, effectPeriod, shape, normalized)
         return
       }
 
@@ -718,17 +763,25 @@ export function createLogitechHidppDriver() {
           session.pendingArgs = args
           return
         }
-        await commitEffect(session, args, key, motion, effectPeriod)
+        await commitEffect(session, args, key, motion, effectPeriod, shape, normalized)
         return
       }
 
       // Hold the semantic colour stable, then wait for the next breathing
-      // trough so the effect reset is invisible.
+      // trough so the effect reset is invisible.  A wobbling key must not
+      // restart the 250 ms window, or a colour that sits on a quantisation
+      // boundary (purple over breath is one) would never be written at all.
       if (session.pendingKey !== key) {
+        const pendingMatches = session.pendingShape === shape
+          && colorNear(normalized, session.pendingColor)
         session.pendingKey = key
         session.pendingArgs = args
-        session.pendingSince = now
-        return
+        session.pendingShape = shape
+        session.pendingColor = normalized
+        if (!pendingMatches) {
+          session.pendingSince = now
+          return
+        }
       }
       if (now - session.pendingSince < EFFECT_DEBOUNCE_MS) return
       if (
@@ -739,7 +792,7 @@ export function createLogitechHidppDriver() {
         session.pendingArgs = args
         return
       }
-      await commitEffect(session, args, key, motion, effectPeriod)
+      await commitEffect(session, args, key, motion, effectPeriod, shape, normalized)
     },
 
     async release(session) {
