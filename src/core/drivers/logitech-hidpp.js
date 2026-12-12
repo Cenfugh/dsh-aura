@@ -565,7 +565,7 @@ export function createLogitechHidppDriver() {
         lastMotion: null,
         lastShape: null,
         lastColor: null,
-        flashId: null,
+        cueId: null,
         breathingSetAt: 0,
         breathingPeriod: 0,
         pendingKey: null,
@@ -661,28 +661,35 @@ export function createLogitechHidppDriver() {
       const qg = Math.min(255, Math.round(normalized.g / COLOR_QUANTIZATION) * COLOR_QUANTIZATION)
       const qb = Math.min(255, Math.round(normalized.b / COLOR_QUANTIZATION) * COLOR_QUANTIZATION)
 
-      // Alert flashes are 0.5-1.1 s long while the colour-stability debounce is
-      // 250 ms and the next breathing trough can be seconds away.  Waiting for
-      // either would outlast the flash, so paint it as one static colour for
-      // the whole flash and let the base effect return when it ends.
-      const flashKind = options.flash === 'error' || options.flash === 'attention'
-        ? options.flash
-        : null
-      if (flashKind) {
-        const flashId = options.flashId ?? flashKind
-        if (session.flashId === flashId) return
+      // One-shot cues (alerts, the completion flash, and the green/amber ending)
+      // are 0.2-1.4 s of full-field colour.  The firmware engine paints one
+      // static effect at a time, and the trough wait below can be a whole 3 s
+      // breathing period away, so deferring a cue means it is often never
+      // written at all: the board keeps breathing the previous base colour and
+      // the turn-end cue is invisible.  Paint every active cue immediately as a
+      // static colour; commitEffect records motion 'steady', so the base state
+      // is restored immediately (not after a trough) once the cue is over.
+      const cueKind = options.flash ?? options.ending ?? null
+      if (cueKind) {
+        // The complete flash and both endings fade in from black. Painting that
+        // first frame would blank the board for a frame before the cue appears.
+        if (normalized.r + normalized.g + normalized.b === 0) return
+        const cueId = options.flash
+          ? `flash:${options.flashId ?? options.flash}`
+          : `ending:${options.endingId ?? options.ending}`
+        if (session.cueId === cueId) return
         const scale = brightness / 100
-        const flashArgs = staticEffectArgs(
+        const cueArgs = staticEffectArgs(
           session.staticEffectIndex,
           Math.round(qr * scale),
           Math.round(qg * scale),
           Math.round(qb * scale),
         )
-        await commitEffect(session, flashArgs, `flash:${flashId}`, 'steady', 0)
-        session.flashId = flashId
+        await commitEffect(session, cueArgs, `cue:${cueId}`, 'steady', 0)
+        session.cueId = cueId
         return
       }
-      session.flashId = null
+      session.cueId = null
 
       let key
       let args
@@ -739,15 +746,15 @@ export function createLogitechHidppDriver() {
 
       const now = Date.now()
       const modeChanged = session.lastMotion !== null && session.lastMotion !== motion
+      // Waking from an idle black frame is a takeover, not a colour tweak: the
+      // firmware breathing period the trough wait would use was started by the
+      // black commit, so colouring in there can waste up to a full 3s.
+      const lastColor = session.lastColor
+      const risingFromBlack = Boolean(
+        lastColor && lastColor.r + lastColor.g + lastColor.b === 0,
+      )
 
-      // Completed preview flashes are short: write immediately so the preview
-      // cannot end before the colour reaches the wire.
-      if (options.preview && options.flash === 'complete') {
-        await commitEffect(session, args, key, motion, effectPeriod, shape, normalized)
-        return
-      }
-
-      if (session.lastEffect === null || modeChanged) {
+      if (session.lastEffect === null || modeChanged || risingFromBlack) {
         await commitEffect(session, args, key, motion, effectPeriod, shape, normalized)
         return
       }

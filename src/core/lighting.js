@@ -14,7 +14,7 @@ export const COLOR_MODES = Object.freeze(['single', 'state'])
 export const MOTIONS = Object.freeze(['steady', 'breath', 'flow'])
 export const BASE_STATES = Object.freeze(['streaming', 'tooling', 'orchestrating', 'pending'])
 export const PROGRAM_VERSION = 3
-export const LIGHTING_REVISION = '0.2.4-wake-v19'
+export const LIGHTING_REVISION = '0.2.4-wake-v20'
 
 export const TONES = Object.freeze({
   blue: Object.freeze({ hex: '#2F7BFF', rgb: Object.freeze([47, 123, 255]) }),

@@ -1376,11 +1376,17 @@ var AuraController = class {
     const flashActive = Boolean(
       flashKind && nowMs - program.flash.startedAtMs < flashDurationMs(flashKind, options)
     );
+    const endingKind = program?.ending?.kind ?? null;
+    const endingActive = Boolean(
+      endingKind && nowMs - program.ending.startedAtMs < endingDurationMs(endingKind, options)
+    );
     const renderOptions = {
       ...options,
       preview: this._previewActive(nowMs) || Boolean(program?.preview),
       flash: flashActive ? flashKind : null,
       flashId: flashActive ? program.flash.id : null,
+      ending: endingActive ? endingKind : null,
+      endingId: endingActive ? program.ending.id : null,
       flowPhase,
       takeoverGain,
       // While the cold takeover ramp is still running, do not additionally fade
@@ -3892,7 +3898,7 @@ function createLogitechHidppDriver() {
         lastMotion: null,
         lastShape: null,
         lastColor: null,
-        flashId: null,
+        cueId: null,
         breathingSetAt: 0,
         breathingPeriod: 0,
         pendingKey: null,
@@ -3976,22 +3982,23 @@ function createLogitechHidppDriver() {
       const qr = Math.min(255, Math.round(normalized.r / COLOR_QUANTIZATION) * COLOR_QUANTIZATION);
       const qg = Math.min(255, Math.round(normalized.g / COLOR_QUANTIZATION) * COLOR_QUANTIZATION);
       const qb = Math.min(255, Math.round(normalized.b / COLOR_QUANTIZATION) * COLOR_QUANTIZATION);
-      const flashKind = options.flash === "error" || options.flash === "attention" ? options.flash : null;
-      if (flashKind) {
-        const flashId = options.flashId ?? flashKind;
-        if (session.flashId === flashId) return;
+      const cueKind = options.flash ?? options.ending ?? null;
+      if (cueKind) {
+        if (normalized.r + normalized.g + normalized.b === 0) return;
+        const cueId = options.flash ? `flash:${options.flashId ?? options.flash}` : `ending:${options.endingId ?? options.ending}`;
+        if (session.cueId === cueId) return;
         const scale = brightness / 100;
-        const flashArgs = staticEffectArgs(
+        const cueArgs = staticEffectArgs(
           session.staticEffectIndex,
           Math.round(qr * scale),
           Math.round(qg * scale),
           Math.round(qb * scale)
         );
-        await commitEffect(session, flashArgs, `flash:${flashId}`, "steady", 0);
-        session.flashId = flashId;
+        await commitEffect(session, cueArgs, `cue:${cueId}`, "steady", 0);
+        session.cueId = cueId;
         return;
       }
-      session.flashId = null;
+      session.cueId = null;
       let key;
       let args;
       let shape;
@@ -4034,11 +4041,11 @@ function createLogitechHidppDriver() {
       }
       const now = Date.now();
       const modeChanged = session.lastMotion !== null && session.lastMotion !== motion;
-      if (options.preview && options.flash === "complete") {
-        await commitEffect(session, args, key, motion, effectPeriod, shape, normalized);
-        return;
-      }
-      if (session.lastEffect === null || modeChanged) {
+      const lastColor = session.lastColor;
+      const risingFromBlack = Boolean(
+        lastColor && lastColor.r + lastColor.g + lastColor.b === 0
+      );
+      if (session.lastEffect === null || modeChanged || risingFromBlack) {
         await commitEffect(session, args, key, motion, effectPeriod, shape, normalized);
         return;
       }
