@@ -6,9 +6,11 @@ All notable changes to this project are documented in this file. The format is b
 
 ### Added
 
-- Logitech G PRO X TKL RAPID (`0x046D:0xC35B`) HID++ 2.0 driver: whole-keyboard single-colour status lighting through `0x8071`.
-- Logitech onboard-mode gating and profile restore: only take over while the keyboard runs its onboard profile, skip G HUB's host/software mode, and reactivate the saved onboard profile with `0x8101 fn9 Configure` on release so the onboard lighting returns.
-- Show a persistent "G HUB software mode: takeover skipped" hint in Settings and `aura_control status` when the keyboard is in vendor host mode (host and WebHID channels).
+- Logitech G PRO X TKL RAPID (`0x046D:0xC35B`) HID++ 2.0 driver: whole-keyboard firmware steady/breath status lighting through `0x8071`.
+- Logitech status lighting uses the keyboard firmware Fixed/Breathing effects (`steady` / `breath`) with per-state colours; the host writes `0x8071` only when the semantic colour or speed changes instead of streaming per-key `0x8081` frames.
+- Debounce Logitech firmware-breathing colour changes (quantised RGB + 250ms stability) and apply them at the next breathing trough, so preview flashes and state changes do not restart the effect at a bright phase.
+- Logitech onboard-mode gating and profile restore: only take over while the keyboard runs its onboard profile, skip host-layer ownership (G HUB or another process), and reactivate the saved onboard profile with `0x8101 fn9 Configure` on release so the onboard lighting returns.
+- Show a persistent "Host lighting layer active: takeover skipped" hint in Settings and `aura_control status` when the host lighting layer is owned by G HUB or another process (host and WebHID channels).
 - Open macOS vendor HID interfaces non-exclusively so G HUB keeps seeing the keyboard while dsh-aura owns it.
 
 ### Fixed

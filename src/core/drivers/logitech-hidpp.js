@@ -5,11 +5,16 @@
  *   0x8071 RGB_EFFECTS       - one firmware cluster; static / breathing / cycle...
  *   0x8101 PROFILE_MANAGEMENT - host mode (0x05) / firmware mode (0x03)
  *
- * dsh-aura treats the whole keyboard as a single virtual lamp: the status colour
- * is rendered into 0x8071's static effect.  When G HUB is running it already
- * owns the 0x8071 software-control flags; the driver borrows those exact flags
- * and gives them back on release.  It also paints black before handing back, so
- * a preview colour never sticks and G HUB keeps working without a replug.
+ * dsh-aura uses the keyboard's firmware effect engine for status lighting:
+ * steady maps to the Fixed effect, breath maps to Breathing with the state
+ * colour and a period derived from breathScale.  The host writes 0x8071 only
+ * when the semantic colour or speed changes; there is no per-frame 0x8081
+ * streaming.
+ *
+ * When G HUB is running it already owns the 0x8071 software-control flags; the
+ * driver borrows those exact flags and gives them back on release.  It also
+ * paints black before handing back, so a preview colour never sticks and G HUB
+ * keeps working without a replug.
  *
  * Pure ECMAScript + Uint8Array, so the same code runs over node-hid and WebHID.
  */
@@ -32,6 +37,13 @@ export const HIDPP_FN_POWER_MODE = 0x08
 export const HIDPP_MODE_HOST = 0x05
 export const HIDPP_MODE_FIRMWARE = 0x03
 export const HIDPP_STATIC_EFFECT_ID = 0x0001
+export const HIDPP_BREATHING_EFFECT_ID = 0x000a
+
+const EFFECT_DEBOUNCE_MS = 250
+const TROUGH_WINDOW_MS = 80
+const RELEASE_FLUSH_MS = 200
+const PREVIEW_MAX_PERIOD_MS = 1500
+const COLOR_QUANTIZATION = 16
 /** G PRO X TKL RAPID user profile directory: 5 entries, 56 bytes. */
 export const HIDPP_PROFILE_DIR_ADDR = 0x0000
 export const HIDPP_PROFILE_DIR_SIZE = 56
@@ -310,7 +322,16 @@ async function activateProfile(session, profile) {
   await request(session, HIDPP_LONG_REPORT_ID, session.profileIndex, HIDPP_PROFILE_FN_CONFIGURE, args)
 }
 
+function sleep(ms) {
+  return new Promise(resolve => setTimeout(resolve, ms))
+}
+
 async function findStaticEffectIndex(session) {
+  const index = await findEffectIndex(session, HIDPP_STATIC_EFFECT_ID)
+  return index >= 0 ? index : 1
+}
+
+async function findEffectIndex(session, effectId) {
   const cluster = await request(
     session,
     HIDPP_SHORT_REPORT_ID,
@@ -328,20 +349,54 @@ async function findStaticEffectIndex(session) {
       new Uint8Array([0x00, effectIndex, 0x00]),
     )
     if (!info) continue
-    const effectId = (info[5] << 8) | info[6]
-    if (effectId === HIDPP_STATIC_EFFECT_ID) return effectIndex
+    const id = (info[5] << 8) | info[6]
+    if (id === effectId) return effectIndex
   }
-  return 1
+  return -1
 }
 
-/** Fire-and-forget static frame.  The render loop must not wait for an ACK. */
-async function writeStatic(session, r, g, b) {
-  const swId = 0x0f
-  const args = staticEffectArgs(session.staticEffectIndex, r, g, b)
-  await session.port.writeOutput(
-    HIDPP_LONG_REPORT_ID,
-    encodeHidppPayload(session.featureIndex, HIDPP_FN_SET_EFFECT, swId, args),
-  )
+function normalizeEffectColor(r, g, b) {
+  const max = Math.max(r, g, b)
+  if (max < 8) return { r: 0, g: 0, b: 0 }
+  const scale = 255 / max
+  return {
+    r: Math.round(r * scale),
+    g: Math.round(g * scale),
+    b: Math.round(b * scale),
+  }
+}
+
+function breathingEffectArgs(effectIndex, r, g, b, periodMs, intensity) {
+  const args = new Uint8Array(16)
+  args[0] = 0x00
+  args[1] = effectIndex & 0xff
+  args[2] = r & 0xff
+  args[3] = g & 0xff
+  args[4] = b & 0xff
+  args[5] = (periodMs >> 8) & 0xff
+  args[6] = periodMs & 0xff
+  // Waveform is ignored by this firmware; period is the only usable knob.
+  args[7] = 0x01
+  args[8] = Math.max(1, Math.min(100, Math.round(intensity))) & 0xff
+  args[12] = 0x01 // volatile only
+  return args
+}
+
+function untilTrough(session, nowMs) {
+  if (session.breathingPeriod <= 0) return 0
+  const elapsed = nowMs - session.breathingSetAt
+  const phase = ((elapsed % session.breathingPeriod) + session.breathingPeriod) % session.breathingPeriod
+  return phase < 1 ? 0 : session.breathingPeriod - phase
+}
+
+async function commitEffect(session, args, key, motion, effectPeriod) {
+  await request(session, HIDPP_LONG_REPORT_ID, session.featureIndex, HIDPP_FN_SET_EFFECT, args)
+  session.lastEffect = key
+  session.lastMotion = motion
+  session.breathingSetAt = Date.now()
+  session.breathingPeriod = effectPeriod
+  session.pendingKey = null
+  session.pendingArgs = null
 }
 
 /** Static frame with a matching ACK read, used by acquire/release. */
@@ -351,15 +406,51 @@ async function writeStaticAndWait(session, r, g, b) {
 }
 
 export function createLogitechHidppDriver() {
-  const lamps = Object.freeze([
-    Object.freeze({ id: 0, zone: 'ambient', u: 0.5, v: 0.5 }),
-  ])
+  // Physical TKL ANSI layout.  The zone ids come from OpenRGB's
+  // hidpp20_key_name_to_zone map; x is a keyboard column, row is the physical
+  // row.  They describe the board for getLamps() and the status/average colour;
+  // the firmware effect itself paints the whole board.
+  const KEY_ROWS = [
+    // top strip (Brightness / Play/Pause / Next)
+    [[150, 15.5], [152, 16.5], [154, 17.5]],
+    // F row
+    [[38, 0], [55, 2], [56, 3], [57, 4], [58, 5], [59, 6], [60, 7], [61, 8],
+      [62, 9], [63, 10], [64, 11], [65, 12], [66, 13],
+      [67, 15.5], [68, 16.5], [69, 17.5]],
+    // digits row
+    [[50, 0], [27, 1], [28, 2], [29, 3], [30, 4], [31, 5], [32, 6], [33, 7],
+      [34, 8], [35, 9], [36, 10], [42, 11], [43, 12], [39, 13.5],
+      [70, 15.5], [71, 16.5], [72, 17.5]],
+    // Q row
+    [[40, 0], [17, 1.5], [23, 2.5], [5, 3.5], [18, 4.5], [20, 5.5], [25, 6.5],
+      [21, 7.5], [9, 8.5], [15, 9.5], [16, 10.5], [44, 11.5], [45, 12.5],
+      [46, 13.5], [73, 15.5], [74, 16.5], [75, 17.5]],
+    // A row
+    [[54, 0], [1, 1.7], [19, 2.7], [4, 3.7], [6, 4.7], [7, 5.7], [8, 6.7],
+      [10, 7.7], [11, 8.7], [12, 9.7], [48, 10.7], [49, 11.7], [37, 12.7]],
+    // Z row
+    [[105, 0], [26, 2.2], [24, 3.2], [3, 4.2], [22, 5.2], [2, 6.2], [14, 7.2],
+      [13, 8.2], [51, 9.2], [52, 10.2], [53, 11.2], [109, 12.2], [79, 16.5]],
+    // bottom row
+    [[104, 0], [107, 1.3], [106, 2.3], [41, 3.3], [110, 8.3], [111, 9.3],
+      [98, 10.3], [108, 11.3], [77, 15.5], [78, 16.5], [76, 17.5]],
+  ]
+  let nextLampId = 0
+  const lamps = Object.freeze(KEY_ROWS.flatMap((row, rowIndex) =>
+    row.map(([hwZone, x]) => Object.freeze({
+      id: nextLampId++,
+      zone: 'ambient',
+      u: x / 18.5,
+      v: rowIndex / (KEY_ROWS.length - 1),
+      hwZone,
+    })),
+  ))
 
   return {
     id: 'logitech-hidpp',
     displayName: 'Logitech G PRO X TKL RAPID',
-    // Hardware smoke-tested on macOS: onboard-mode gating, static colour,
-    // fn9 profile restore, and host-mode skip.
+    // Hardware smoke-tested on macOS: onboard-mode gating, firmware
+    // Fixed/Breathing status effects, fn9 profile restore, host-mode skip.
     verified: true,
     filters: [{
       vendorId: LOGITECH_VENDOR_ID,
@@ -372,7 +463,7 @@ export function createLogitechHidppDriver() {
       zones: ['ambient'],
       defaultZones: ['ambient'],
       color: true,
-      layout: 'point',
+      layout: 'area',
       motions: ['steady', 'breath'],
       flowStyles: [],
       maxFps: 15,
@@ -394,8 +485,9 @@ export function createLogitechHidppDriver() {
       return desc.usagePage === 0 && desc.interfaceNumber === 2
     },
 
-    getLamps() {
-      return lamps
+    getLamps(activeZones) {
+      if (!activeZones || activeZones.has('ambient')) return lamps
+      return []
     },
 
     async acquire(port) {
@@ -405,10 +497,16 @@ export function createLogitechHidppDriver() {
         featureIndex: 0,
         profileIndex: 0,
         staticEffectIndex: 1,
+        breathingIndex: -1,
+        lastEffect: null,
+        lastMotion: null,
+        breathingSetAt: 0,
+        breathingPeriod: 0,
+        pendingKey: null,
+        pendingArgs: null,
+        pendingSince: 0,
         previous: { control: 0, events: 0 },
         vendorProfile: null,
-        lastRgb: null,
-        lastWriteAt: 0,
       }
       let claimed = false
       try {
@@ -424,12 +522,13 @@ export function createLogitechHidppDriver() {
         // means G HUB (or another vendor app) owns the host lighting layer.
         const mode = await readProfileMode(session)
         if (!mode) return { skipped: true, reason: 'mode-unreadable' }
-        if (mode.mode === 0x00) return { skipped: true, reason: 'vendor-host-mode' }
+        if (mode.mode === 0x00) return { skipped: true, reason: 'host-layer-active' }
         const vendorProfile = await readUserProfile(session, mode.activeLo)
         if (!vendorProfile) return { skipped: true, reason: 'profile-unreadable' }
         session.vendorProfile = vendorProfile
 
         session.staticEffectIndex = await findStaticEffectIndex(session)
+        session.breathingIndex = await findEffectIndex(session, HIDPP_BREATHING_EFFECT_ID)
 
         // Reuse the vendor app's own control/event flags when it already owns
         // the device.  Claiming a different set would disturb G HUB's session.
@@ -441,6 +540,9 @@ export function createLogitechHidppDriver() {
         claimed = true
         await setPowerMode(session, 1)
         await setProfileMode(session, HIDPP_MODE_HOST)
+
+        // Black base until the first effect write.
+        await writeStaticAndWait(session, 0, 0, 0)
         return session
       } catch (err) {
         if (claimed) {
@@ -459,30 +561,131 @@ export function createLogitechHidppDriver() {
       }
     },
 
-    async render(session, rgbBuffer) {
+    async render(session, rgbBuffer, options = {}) {
       if (!session || !rgbBuffer || rgbBuffer.length < 3) return
-      const r = rgbBuffer[0]
-      const g = rgbBuffer[1]
-      const b = rgbBuffer[2]
-      const now = Date.now()
-      const last = session.lastRgb
-      if (
-        last &&
-        now - session.lastWriteAt < 40 &&
-        Math.abs(r - last[0]) <= 2 &&
-        Math.abs(g - last[1]) <= 2 &&
-        Math.abs(b - last[2]) <= 2
-      ) {
+      const count = Math.floor(rgbBuffer.length / 3)
+      let avgR = 0
+      let avgG = 0
+      let avgB = 0
+      for (let i = 0; i < count; i++) {
+        avgR += rgbBuffer[i * 3]
+        avgG += rgbBuffer[i * 3 + 1]
+        avgB += rgbBuffer[i * 3 + 2]
+      }
+      const normalized = normalizeEffectColor(
+        Math.round(avgR / count),
+        Math.round(avgG / count),
+        Math.round(avgB / count),
+      )
+      const rawBrightness = Number(options.brightness)
+      const brightness = Number.isFinite(rawBrightness)
+        ? Math.max(0, Math.min(100, Math.round(rawBrightness)))
+        : 100
+      const motion = options.motion === 'steady' ? 'steady' : 'breath'
+
+      // Quantise the representative colour.  The preview breathes/flashes the
+      // buffer every frame, so an exact RGB comparison would rewrite 0x8071
+      // constantly and restart the firmware breathing.
+      const qr = Math.min(255, Math.round(normalized.r / COLOR_QUANTIZATION) * COLOR_QUANTIZATION)
+      const qg = Math.min(255, Math.round(normalized.g / COLOR_QUANTIZATION) * COLOR_QUANTIZATION)
+      const qb = Math.min(255, Math.round(normalized.b / COLOR_QUANTIZATION) * COLOR_QUANTIZATION)
+
+      let key
+      let args
+      let effectPeriod = 0
+      if (motion === 'steady' || session.breathingIndex < 0) {
+        const scale = brightness / 100
+        const r = Math.round(qr * scale)
+        const g = Math.round(qg * scale)
+        const b = Math.round(qb * scale)
+        args = staticEffectArgs(session.staticEffectIndex, r, g, b)
+        key = `steady:${r},${g},${b}`
+      } else {
+        const rawScale = Number(options.scales?.breathScale)
+        const scale = Math.max(0.5, Math.min(2, Number.isFinite(rawScale) ? rawScale : 1))
+        const configuredPeriod = Math.max(500, Math.min(20000, Math.round(3000 / scale)))
+        const period = options.preview
+          ? Math.min(configuredPeriod, PREVIEW_MAX_PERIOD_MS)
+          : configuredPeriod
+        const intensity = Math.max(1, Math.min(100, brightness || 1))
+        args = breathingEffectArgs(
+          session.breathingIndex,
+          qr,
+          qg,
+          qb,
+          period,
+          intensity,
+        )
+        effectPeriod = period
+        key = `breath:${qr},${qg},${qb}:${period}:${intensity}`
+      }
+
+      if (session.lastEffect === key) {
+        session.pendingKey = null
+        session.pendingArgs = null
         return
       }
-      await writeStatic(session, r, g, b)
-      session.lastRgb = [r, g, b]
-      session.lastWriteAt = now
+
+      const now = Date.now()
+      const modeChanged = session.lastMotion !== null && session.lastMotion !== motion
+
+      // Completed preview flashes are short: write immediately so the preview
+      // cannot end before the colour reaches the wire.
+      if (options.preview && options.flash === 'complete') {
+        await commitEffect(session, args, key, motion, effectPeriod)
+        return
+      }
+
+      if (session.lastEffect === null || modeChanged) {
+        await commitEffect(session, args, key, motion, effectPeriod)
+        return
+      }
+
+      if (options.preview) {
+        // Preview skips the stability debounce but still waits for the current
+        // breathing to reach its trough, so the swap happens in the dark.
+        if (
+          motion === 'breath' &&
+          session.lastMotion === 'breath' &&
+          untilTrough(session, now) > TROUGH_WINDOW_MS
+        ) {
+          session.pendingArgs = args
+          return
+        }
+        await commitEffect(session, args, key, motion, effectPeriod)
+        return
+      }
+
+      // Hold the semantic colour stable, then wait for the next breathing
+      // trough so the effect reset is invisible.
+      if (session.pendingKey !== key) {
+        session.pendingKey = key
+        session.pendingArgs = args
+        session.pendingSince = now
+        return
+      }
+      if (now - session.pendingSince < EFFECT_DEBOUNCE_MS) return
+      if (
+        motion === 'breath' &&
+        session.lastMotion === 'breath' &&
+        untilTrough(session, now) > TROUGH_WINDOW_MS
+      ) {
+        session.pendingArgs = args
+        return
+      }
+      await commitEffect(session, args, key, motion, effectPeriod)
     },
 
     async release(session) {
       if (!session) return
       const { port } = session
+      if (session.pendingArgs) {
+        try {
+          await request(session, HIDPP_LONG_REPORT_ID, session.featureIndex, HIDPP_FN_SET_EFFECT, session.pendingArgs)
+          session.pendingArgs = null
+          await sleep(RELEASE_FLUSH_MS)
+        } catch { /* best effort */ }
+      }
       try {
         await writeStaticAndWait(session, 0, 0, 0)
       } catch { /* device may already be asleep */ }

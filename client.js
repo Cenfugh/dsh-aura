@@ -1233,6 +1233,8 @@ var AuraController = class {
     const takeoverGain = sinceAcquire < TAKEOVER_RAMP_MS ? TAKEOVER_FLOOR + (1 - TAKEOVER_FLOOR) * smoothstep012(sinceAcquire / TAKEOVER_RAMP_MS) : 1;
     const renderOptions = {
       ...options,
+      preview: Boolean(this.previewProgram && nowMs < this.previewUntilMs),
+      flash: program?.flash?.kind ?? null,
       flowPhase,
       takeoverGain,
       // While the cold takeover ramp is still running, do not additionally fade
@@ -1248,7 +1250,7 @@ var AuraController = class {
     sink.pendingCatchUp = false;
     const peak = peakOf(sink.currentBuf);
     const write = (async () => {
-      await sink.driver.render(sink.session, sink.currentBuf);
+      await sink.driver.render(sink.session, sink.currentBuf, renderOptions);
     })();
     sink.pendingWrite = write;
     write.then(() => {
@@ -3238,6 +3240,12 @@ var HIDPP_FN_POWER_MODE = 8;
 var HIDPP_MODE_HOST = 5;
 var HIDPP_MODE_FIRMWARE = 3;
 var HIDPP_STATIC_EFFECT_ID = 1;
+var HIDPP_BREATHING_EFFECT_ID = 10;
+var EFFECT_DEBOUNCE_MS = 250;
+var TROUGH_WINDOW_MS = 80;
+var RELEASE_FLUSH_MS = 200;
+var PREVIEW_MAX_PERIOD_MS = 1500;
+var COLOR_QUANTIZATION = 16;
 var HIDPP_PROFILE_DIR_ADDR = 0;
 var HIDPP_PROFILE_DIR_SIZE = 56;
 var HIDPP_PROFILE_FN_LOAD = 8;
@@ -3452,7 +3460,14 @@ async function activateProfile(session, profile) {
   args[10] = profile.crc & 255;
   await request(session, HIDPP_LONG_REPORT_ID, session.profileIndex, HIDPP_PROFILE_FN_CONFIGURE, args);
 }
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
 async function findStaticEffectIndex(session) {
+  const index = await findEffectIndex(session, HIDPP_STATIC_EFFECT_ID);
+  return index >= 0 ? index : 1;
+}
+async function findEffectIndex(session, effectId) {
   const cluster = await request(
     session,
     HIDPP_SHORT_REPORT_ID,
@@ -3470,32 +3485,179 @@ async function findStaticEffectIndex(session) {
       new Uint8Array([0, effectIndex, 0])
     );
     if (!info) continue;
-    const effectId = info[5] << 8 | info[6];
-    if (effectId === HIDPP_STATIC_EFFECT_ID) return effectIndex;
+    const id = info[5] << 8 | info[6];
+    if (id === effectId) return effectIndex;
   }
-  return 1;
+  return -1;
 }
-async function writeStatic(session, r, g, b) {
-  const swId = 15;
-  const args = staticEffectArgs(session.staticEffectIndex, r, g, b);
-  await session.port.writeOutput(
-    HIDPP_LONG_REPORT_ID,
-    encodeHidppPayload(session.featureIndex, HIDPP_FN_SET_EFFECT, swId, args)
-  );
+function normalizeEffectColor(r, g, b) {
+  const max = Math.max(r, g, b);
+  if (max < 8) return { r: 0, g: 0, b: 0 };
+  const scale = 255 / max;
+  return {
+    r: Math.round(r * scale),
+    g: Math.round(g * scale),
+    b: Math.round(b * scale)
+  };
+}
+function breathingEffectArgs(effectIndex, r, g, b, periodMs, intensity) {
+  const args = new Uint8Array(16);
+  args[0] = 0;
+  args[1] = effectIndex & 255;
+  args[2] = r & 255;
+  args[3] = g & 255;
+  args[4] = b & 255;
+  args[5] = periodMs >> 8 & 255;
+  args[6] = periodMs & 255;
+  args[7] = 1;
+  args[8] = Math.max(1, Math.min(100, Math.round(intensity))) & 255;
+  args[12] = 1;
+  return args;
+}
+function untilTrough(session, nowMs) {
+  if (session.breathingPeriod <= 0) return 0;
+  const elapsed = nowMs - session.breathingSetAt;
+  const phase = (elapsed % session.breathingPeriod + session.breathingPeriod) % session.breathingPeriod;
+  return phase < 1 ? 0 : session.breathingPeriod - phase;
+}
+async function commitEffect(session, args, key, motion, effectPeriod) {
+  await request(session, HIDPP_LONG_REPORT_ID, session.featureIndex, HIDPP_FN_SET_EFFECT, args);
+  session.lastEffect = key;
+  session.lastMotion = motion;
+  session.breathingSetAt = Date.now();
+  session.breathingPeriod = effectPeriod;
+  session.pendingKey = null;
+  session.pendingArgs = null;
 }
 async function writeStaticAndWait(session, r, g, b) {
   const args = staticEffectArgs(session.staticEffectIndex, r, g, b);
   await request(session, HIDPP_LONG_REPORT_ID, session.featureIndex, HIDPP_FN_SET_EFFECT, args);
 }
 function createLogitechHidppDriver() {
-  const lamps = Object.freeze([
-    Object.freeze({ id: 0, zone: "ambient", u: 0.5, v: 0.5 })
-  ]);
+  const KEY_ROWS = [
+    // top strip (Brightness / Play/Pause / Next)
+    [[150, 15.5], [152, 16.5], [154, 17.5]],
+    // F row
+    [
+      [38, 0],
+      [55, 2],
+      [56, 3],
+      [57, 4],
+      [58, 5],
+      [59, 6],
+      [60, 7],
+      [61, 8],
+      [62, 9],
+      [63, 10],
+      [64, 11],
+      [65, 12],
+      [66, 13],
+      [67, 15.5],
+      [68, 16.5],
+      [69, 17.5]
+    ],
+    // digits row
+    [
+      [50, 0],
+      [27, 1],
+      [28, 2],
+      [29, 3],
+      [30, 4],
+      [31, 5],
+      [32, 6],
+      [33, 7],
+      [34, 8],
+      [35, 9],
+      [36, 10],
+      [42, 11],
+      [43, 12],
+      [39, 13.5],
+      [70, 15.5],
+      [71, 16.5],
+      [72, 17.5]
+    ],
+    // Q row
+    [
+      [40, 0],
+      [17, 1.5],
+      [23, 2.5],
+      [5, 3.5],
+      [18, 4.5],
+      [20, 5.5],
+      [25, 6.5],
+      [21, 7.5],
+      [9, 8.5],
+      [15, 9.5],
+      [16, 10.5],
+      [44, 11.5],
+      [45, 12.5],
+      [46, 13.5],
+      [73, 15.5],
+      [74, 16.5],
+      [75, 17.5]
+    ],
+    // A row
+    [
+      [54, 0],
+      [1, 1.7],
+      [19, 2.7],
+      [4, 3.7],
+      [6, 4.7],
+      [7, 5.7],
+      [8, 6.7],
+      [10, 7.7],
+      [11, 8.7],
+      [12, 9.7],
+      [48, 10.7],
+      [49, 11.7],
+      [37, 12.7]
+    ],
+    // Z row
+    [
+      [105, 0],
+      [26, 2.2],
+      [24, 3.2],
+      [3, 4.2],
+      [22, 5.2],
+      [2, 6.2],
+      [14, 7.2],
+      [13, 8.2],
+      [51, 9.2],
+      [52, 10.2],
+      [53, 11.2],
+      [109, 12.2],
+      [79, 16.5]
+    ],
+    // bottom row
+    [
+      [104, 0],
+      [107, 1.3],
+      [106, 2.3],
+      [41, 3.3],
+      [110, 8.3],
+      [111, 9.3],
+      [98, 10.3],
+      [108, 11.3],
+      [77, 15.5],
+      [78, 16.5],
+      [76, 17.5]
+    ]
+  ];
+  let nextLampId = 0;
+  const lamps = Object.freeze(KEY_ROWS.flatMap(
+    (row, rowIndex) => row.map(([hwZone, x]) => Object.freeze({
+      id: nextLampId++,
+      zone: "ambient",
+      u: x / 18.5,
+      v: rowIndex / (KEY_ROWS.length - 1),
+      hwZone
+    }))
+  ));
   return {
     id: "logitech-hidpp",
     displayName: "Logitech G PRO X TKL RAPID",
-    // Hardware smoke-tested on macOS: onboard-mode gating, static colour,
-    // fn9 profile restore, and host-mode skip.
+    // Hardware smoke-tested on macOS: onboard-mode gating, firmware
+    // Fixed/Breathing status effects, fn9 profile restore, host-mode skip.
     verified: true,
     filters: [{
       vendorId: LOGITECH_VENDOR_ID,
@@ -3508,7 +3670,7 @@ function createLogitechHidppDriver() {
       zones: ["ambient"],
       defaultZones: ["ambient"],
       color: true,
-      layout: "point",
+      layout: "area",
       motions: ["steady", "breath"],
       flowStyles: [],
       maxFps: 15,
@@ -3527,8 +3689,9 @@ function createLogitechHidppDriver() {
       if (desc.usagePage === HIDPP_USAGE_PAGE && desc.usage === HIDPP_USAGE) return true;
       return desc.usagePage === 0 && desc.interfaceNumber === 2;
     },
-    getLamps() {
-      return lamps;
+    getLamps(activeZones) {
+      if (!activeZones || activeZones.has("ambient")) return lamps;
+      return [];
     },
     async acquire(port) {
       const session = {
@@ -3537,10 +3700,16 @@ function createLogitechHidppDriver() {
         featureIndex: 0,
         profileIndex: 0,
         staticEffectIndex: 1,
+        breathingIndex: -1,
+        lastEffect: null,
+        lastMotion: null,
+        breathingSetAt: 0,
+        breathingPeriod: 0,
+        pendingKey: null,
+        pendingArgs: null,
+        pendingSince: 0,
         previous: { control: 0, events: 0 },
-        vendorProfile: null,
-        lastRgb: null,
-        lastWriteAt: 0
+        vendorProfile: null
       };
       let claimed = false;
       try {
@@ -3553,11 +3722,12 @@ function createLogitechHidppDriver() {
         session.previous = await readSwControl(session);
         const mode = await readProfileMode(session);
         if (!mode) return { skipped: true, reason: "mode-unreadable" };
-        if (mode.mode === 0) return { skipped: true, reason: "vendor-host-mode" };
+        if (mode.mode === 0) return { skipped: true, reason: "host-layer-active" };
         const vendorProfile = await readUserProfile(session, mode.activeLo);
         if (!vendorProfile) return { skipped: true, reason: "profile-unreadable" };
         session.vendorProfile = vendorProfile;
         session.staticEffectIndex = await findStaticEffectIndex(session);
+        session.breathingIndex = await findEffectIndex(session, HIDPP_BREATHING_EFFECT_ID);
         const control = session.previous.control || 3;
         const events = session.previous.control ? session.previous.events : 0;
         if (!await writeSwControl(session, control, events)) {
@@ -3566,6 +3736,7 @@ function createLogitechHidppDriver() {
         claimed = true;
         await setPowerMode(session, 1);
         await setProfileMode(session, HIDPP_MODE_HOST);
+        await writeStaticAndWait(session, 0, 0, 0);
         return session;
       } catch (err) {
         if (claimed) {
@@ -3589,23 +3760,102 @@ function createLogitechHidppDriver() {
         throw err;
       }
     },
-    async render(session, rgbBuffer) {
+    async render(session, rgbBuffer, options = {}) {
       if (!session || !rgbBuffer || rgbBuffer.length < 3) return;
-      const r = rgbBuffer[0];
-      const g = rgbBuffer[1];
-      const b = rgbBuffer[2];
-      const now = Date.now();
-      const last = session.lastRgb;
-      if (last && now - session.lastWriteAt < 40 && Math.abs(r - last[0]) <= 2 && Math.abs(g - last[1]) <= 2 && Math.abs(b - last[2]) <= 2) {
+      const count = Math.floor(rgbBuffer.length / 3);
+      let avgR = 0;
+      let avgG = 0;
+      let avgB = 0;
+      for (let i = 0; i < count; i++) {
+        avgR += rgbBuffer[i * 3];
+        avgG += rgbBuffer[i * 3 + 1];
+        avgB += rgbBuffer[i * 3 + 2];
+      }
+      const normalized = normalizeEffectColor(
+        Math.round(avgR / count),
+        Math.round(avgG / count),
+        Math.round(avgB / count)
+      );
+      const rawBrightness = Number(options.brightness);
+      const brightness = Number.isFinite(rawBrightness) ? Math.max(0, Math.min(100, Math.round(rawBrightness))) : 100;
+      const motion = options.motion === "steady" ? "steady" : "breath";
+      const qr = Math.min(255, Math.round(normalized.r / COLOR_QUANTIZATION) * COLOR_QUANTIZATION);
+      const qg = Math.min(255, Math.round(normalized.g / COLOR_QUANTIZATION) * COLOR_QUANTIZATION);
+      const qb = Math.min(255, Math.round(normalized.b / COLOR_QUANTIZATION) * COLOR_QUANTIZATION);
+      let key;
+      let args;
+      let effectPeriod = 0;
+      if (motion === "steady" || session.breathingIndex < 0) {
+        const scale = brightness / 100;
+        const r = Math.round(qr * scale);
+        const g = Math.round(qg * scale);
+        const b = Math.round(qb * scale);
+        args = staticEffectArgs(session.staticEffectIndex, r, g, b);
+        key = `steady:${r},${g},${b}`;
+      } else {
+        const rawScale = Number(options.scales?.breathScale);
+        const scale = Math.max(0.5, Math.min(2, Number.isFinite(rawScale) ? rawScale : 1));
+        const configuredPeriod = Math.max(500, Math.min(2e4, Math.round(3e3 / scale)));
+        const period = options.preview ? Math.min(configuredPeriod, PREVIEW_MAX_PERIOD_MS) : configuredPeriod;
+        const intensity = Math.max(1, Math.min(100, brightness || 1));
+        args = breathingEffectArgs(
+          session.breathingIndex,
+          qr,
+          qg,
+          qb,
+          period,
+          intensity
+        );
+        effectPeriod = period;
+        key = `breath:${qr},${qg},${qb}:${period}:${intensity}`;
+      }
+      if (session.lastEffect === key) {
+        session.pendingKey = null;
+        session.pendingArgs = null;
         return;
       }
-      await writeStatic(session, r, g, b);
-      session.lastRgb = [r, g, b];
-      session.lastWriteAt = now;
+      const now = Date.now();
+      const modeChanged = session.lastMotion !== null && session.lastMotion !== motion;
+      if (options.preview && options.flash === "complete") {
+        await commitEffect(session, args, key, motion, effectPeriod);
+        return;
+      }
+      if (session.lastEffect === null || modeChanged) {
+        await commitEffect(session, args, key, motion, effectPeriod);
+        return;
+      }
+      if (options.preview) {
+        if (motion === "breath" && session.lastMotion === "breath" && untilTrough(session, now) > TROUGH_WINDOW_MS) {
+          session.pendingArgs = args;
+          return;
+        }
+        await commitEffect(session, args, key, motion, effectPeriod);
+        return;
+      }
+      if (session.pendingKey !== key) {
+        session.pendingKey = key;
+        session.pendingArgs = args;
+        session.pendingSince = now;
+        return;
+      }
+      if (now - session.pendingSince < EFFECT_DEBOUNCE_MS) return;
+      if (motion === "breath" && session.lastMotion === "breath" && untilTrough(session, now) > TROUGH_WINDOW_MS) {
+        session.pendingArgs = args;
+        return;
+      }
+      await commitEffect(session, args, key, motion, effectPeriod);
     },
     async release(session) {
       if (!session) return;
       const { port } = session;
+      if (session.pendingArgs) {
+        try {
+          await request(session, HIDPP_LONG_REPORT_ID, session.featureIndex, HIDPP_FN_SET_EFFECT, session.pendingArgs);
+          session.pendingArgs = null;
+          await sleep(RELEASE_FLUSH_MS);
+        } catch {
+        }
+      }
       try {
         await writeStaticAndWait(session, 0, 0, 0);
       } catch {
@@ -4253,8 +4503,8 @@ var DICT_ZH = {
   channelWebHidIdle: "\u6D4F\u89C8\u5668 WebHID \u5DF2\u5C31\u7EEA \u2014 \u5F53\u524D\u7A7A\u95F2\u5DF2\u5F52\u8FD8\u677F\u8F7D\u706F\u6548",
   channelStandby: "\u7B49\u5F85\u8BBE\u5907\u63A5\u5165\uFF08\u82E5\u4F7F\u7528\u8FDC\u7A0B SSH\uFF0C\u53EF\u70B9\u51FB\u53F3\u4FA7\u6388\u6743\u672C\u5730\u6D4F\u89C8\u5668\u952E\u76D8\uFF09",
   channelPaused: "\u540C\u6B65\u5DF2\u6682\u505C\uFF0C\u786C\u4EF6\u4FDD\u6301\u539F\u751F\u677F\u8F7D\u706F\u6548",
-  channelVendorHost: "G HUB \u8F6F\u4EF6\u6A21\u5F0F\uFF1A\u5DF2\u8DF3\u8FC7\u63A5\u7BA1",
-  vendorHostModeHint: "G HUB \u6B63\u5728\u8F6F\u4EF6\u6A21\u5F0F\u4E0B\u63A7\u5236\u706F\u5149\uFF0Cdsh-aura \u5DF2\u8DF3\u8FC7\u63A5\u7BA1\u3002\u5207\u5230\u677F\u8F7D\u5185\u5B58\u6A21\u5F0F\u540E\u5373\u53EF\u4F7F\u7528\u3002",
+  channelVendorHost: "Host \u706F\u5149\u5C42\u88AB\u5360\u7528\uFF1A\u5DF2\u8DF3\u8FC7\u63A5\u7BA1",
+  vendorHostModeHint: "Host \u706F\u5149\u5C42\u6B63\u88AB\u5360\u7528\uFF08G HUB \u6216\u53E6\u4E00\u4E2A\u8FDB\u7A0B\uFF09\uFF0Cdsh-aura \u5DF2\u8DF3\u8FC7\u63A5\u7BA1\u3002\u5207\u5230\u677F\u8F7D\u6A21\u5F0F\u540E\u5373\u53EF\u4F7F\u7528\u3002",
   vendorProfileHint: "\u5DF2\u8DF3\u8FC7\u63A5\u7BA1\uFF1A\u65E0\u6CD5\u8BFB\u53D6\u952E\u76D8\u7684\u677F\u8F7D profile\u3002",
   vendorModeHint: "\u5DF2\u8DF3\u8FC7\u63A5\u7BA1\uFF1A\u65E0\u6CD5\u8BFB\u53D6\u952E\u76D8\u7684\u706F\u5149\u6A21\u5F0F\u3002",
   webhidPairBtn: "\u6388\u6743\u6D4F\u89C8\u5668 WebHID \u952E\u76D8",
@@ -4323,8 +4573,8 @@ var DICT_EN = {
   channelWebHidIdle: "Browser WebHID ready \u2014 onboard lighting active while idle",
   channelStandby: "Standby \u2014 plug in a supported keyboard or pair via WebHID for remote SSH hosts",
   channelPaused: "Sync paused \u2014 keyboard retains native onboard lighting",
-  channelVendorHost: "G HUB software mode: takeover skipped",
-  vendorHostModeHint: "G HUB is controlling lighting in software mode, so dsh-aura skipped takeover. Switch the keyboard to onboard memory to enable it.",
+  channelVendorHost: "Host lighting layer active: takeover skipped",
+  vendorHostModeHint: "The host lighting layer is owned by G HUB or another process, so dsh-aura skipped takeover. Switch the keyboard to onboard mode to enable it.",
   vendorProfileHint: "Takeover skipped: could not read the keyboard onboard profile.",
   vendorModeHint: "Takeover skipped: could not read the keyboard lighting mode.",
   webhidPairBtn: "Pair via Browser WebHID",
@@ -5009,7 +5259,7 @@ function createAuraSettingsPage(store, t) {
         vendorYield ? h(
           "div",
           { className: "dsh-aura-device-list dsh-aura-vendor-hint" },
-          t(vendorYield.reason === "vendor-host-mode" ? "vendorHostModeHint" : vendorYield.reason === "profile-unreadable" ? "vendorProfileHint" : "vendorModeHint")
+          t(vendorYield.reason === "host-layer-active" ? "vendorHostModeHint" : vendorYield.reason === "profile-unreadable" ? "vendorProfileHint" : "vendorModeHint")
         ) : null,
         !webHidSupport.supported && webHidSupport.reason === "insecure-context" && !hostOwns && cfg.transportMode !== "host" ? h("div", { className: "dsh-aura-device-list" }, t("insecureHint")) : null,
         !webHidSupport.supported && webHidSupport.reason === "no-webhid-api" && !hostOwns && cfg.transportMode !== "host" ? h("div", { className: "dsh-aura-device-list" }, t("noWebHidHint")) : null,

@@ -1364,6 +1364,7 @@ class MockHidppPort {
     this.profileMode = profileMode
     this.activeProfile = activeProfile
     this.configureCalls = []
+    this.effectWrites = []
     this.writes = []
     this.inbox = []
     this.closed = false
@@ -1429,6 +1430,7 @@ class MockHidppPort {
       return
     }
     if (feature === 0x06 && fn === 0x01) {
+      this.effectWrites.push(Array.from(params))
       this.enqueue(0x06, 0x01, swId, [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
       return
     }
@@ -1485,8 +1487,9 @@ test('Logitech PRO X TKL RAPID returns to firmware mode and restores the G HUB c
   const driver = registry.resolveDriver(descriptor)
   assert.ok(driver)
   assert.equal(driver.id, 'logitech-hidpp')
-  assert.equal(driver.capabilities.layout, 'point')
+  assert.equal(driver.capabilities.layout, 'area')
   assert.deepEqual(driver.capabilities.motions, ['steady', 'breath'])
+  assert.equal(driver.capabilities.flowStyles.length, 0)
   // The same HID interface is listed once as usage 1 and once as usage 2;
   // only the vendor HID++ collection (usage 1) may match.
   assert.equal(registry.resolveDriver({ ...descriptor, usage: 2 }), undefined)
@@ -1497,20 +1500,64 @@ test('Logitech PRO X TKL RAPID returns to firmware mode and restores the G HUB c
   assert.equal(port.control, 0x03)
   assert.equal(port.events, 0x05)
 
-  await driver.render(session, new Uint8Array([255, 255, 255]))
-  const staticWrites = port.writes.filter(w => w.payload[1] === 0x06 && (w.payload[2] >> 4) === 0x01)
-  assert.equal(staticWrites.length, 1)
-  const white = staticWrites[0].payload
-  assert.equal(white[2] & 0x0f, 0x0f)
-  assert.equal(white[5], 255)
-  assert.equal(white[6], 255)
-  assert.equal(white[7], 255)
-  assert.equal(white[8], 0x02)
-  assert.equal(white[15], 0x01)
+  assert.equal(driver.getLamps(new Set(['ambient'])).length, 90)
 
-  const before = port.writes.length
-  await driver.render(session, new Uint8Array([255, 255, 255]))
-  assert.equal(port.writes.length, before)
+  await driver.render(session, new Uint8Array([255, 255, 255]), {
+    motion: 'breath',
+    brightness: 100,
+    scales: { breathScale: 1 },
+  })
+  const breathWrites = port.effectWrites.filter(e => e[1] === 2)
+  assert.equal(breathWrites.length, 1)
+  assert.deepEqual(
+    breathWrites[0].slice(0, 13),
+    [0, 2, 255, 255, 255, 0x0b, 0xb8, 1, 100, 0, 0, 0, 1],
+  )
+
+  await driver.render(session, new Uint8Array([255, 255, 255]), {
+    motion: 'breath',
+    brightness: 100,
+    scales: { breathScale: 1 },
+  })
+  assert.equal(port.effectWrites.filter(e => e[1] === 2).length, 1)
+
+  await driver.render(session, new Uint8Array([255, 255, 255]), {
+    motion: 'steady',
+    brightness: 100,
+  })
+  const steady = port.effectWrites.filter(e => e[1] === 1).pop()
+  assert.deepEqual(steady.slice(0, 6), [0, 1, 255, 255, 255, 0x02])
+
+  const completedBefore = port.effectWrites.length
+  await driver.render(session, new Uint8Array([0, 255, 0]), {
+    motion: 'breath',
+    brightness: 100,
+    scales: { breathScale: 1 },
+    preview: true,
+    flash: 'complete',
+  })
+  assert.equal(port.effectWrites.length, completedBefore + 1)
+  const completed = port.effectWrites.filter(e => e[1] === 2).pop()
+  assert.deepEqual(completed.slice(0, 5), [0, 2, 0, 255, 0])
+
+  session.breathingSetAt = Date.now() - 100
+  session.breathingPeriod = 1000
+  const beforeTrough = port.effectWrites.length
+  await driver.render(session, new Uint8Array([0, 0, 255]), {
+    motion: 'breath',
+    brightness: 100,
+    scales: { breathScale: 1 },
+    preview: true,
+  })
+  assert.equal(port.effectWrites.length, beforeTrough)
+  session.breathingSetAt = Date.now() - 950
+  await driver.render(session, new Uint8Array([0, 0, 255]), {
+    motion: 'breath',
+    brightness: 100,
+    scales: { breathScale: 1 },
+    preview: true,
+  })
+  assert.equal(port.effectWrites.length, beforeTrough + 1)
 
   await driver.release(session)
   assert.equal(port.closed, true)
@@ -1538,6 +1585,41 @@ test('Logitech PRO X TKL RAPID returns to firmware mode and restores the G HUB c
   assert.equal(black.payload[7], 0)
 })
 
+test('Logitech driver flushes a pending preview colour before release', async () => {
+  const descriptor = {
+    vendorId: 0x046d,
+    productId: 0xc35b,
+    productName: 'PRO X RAPID',
+    usagePage: 0xff00,
+    usage: 0x01,
+    interfaceNumber: 2,
+  }
+  const driver = createDefaultDriverRegistry().resolveDriver(descriptor)
+  assert.ok(driver)
+  const port = new MockHidppPort()
+  const session = await driver.acquire(port, new Set(['ambient']))
+  assert.ok(session)
+
+  const opts = { motion: 'breath', brightness: 100, scales: { breathScale: 1 }, preview: true }
+  await driver.render(session, new Uint8Array([255, 0, 0]), opts)
+  const beforePending = port.effectWrites.length
+
+  // Force the next preview colour to be held until the trough, then release
+  // before that trough: the release path must flush the pending colour first.
+  session.breathingSetAt = Date.now() - 100
+  session.breathingPeriod = 1000
+  await driver.render(session, new Uint8Array([0, 0, 255]), opts)
+  assert.equal(port.effectWrites.length, beforePending)
+
+  await driver.release(session)
+  assert.equal(port.closed, true)
+  const flushed = port.effectWrites.filter(e => e[1] === 2 && e[2] === 0 && e[3] === 0 && e[4] === 255)
+  assert.equal(flushed.length, 1)
+  const tail = port.effectWrites.slice(-2)
+  assert.deepEqual(tail[0].slice(0, 5), [0, 2, 0, 0, 255])
+  assert.deepEqual(tail[1].slice(0, 3), [0, 1, 0])
+})
+
 test('Logitech driver returns to onboard firmware mode when no vendor claim exists', async () => {
   const descriptor = {
     vendorId: 0x046d,
@@ -1560,7 +1642,7 @@ test('Logitech driver returns to onboard firmware mode when no vendor claim exis
   assert.equal(port.configureCalls.length, 1)
 })
 
-test('Logitech driver skips takeover when the keyboard is in vendor host mode', async () => {
+test('Logitech driver skips takeover when the host lighting layer is active', async () => {
   const descriptor = {
     vendorId: 0x046d,
     productId: 0xc35b,
@@ -1573,7 +1655,7 @@ test('Logitech driver skips takeover when the keyboard is in vendor host mode', 
   const port = new MockHidppPort({ profileMode: 0 })
   const result = await driver.acquire(port, new Set(['ambient']))
   assert.equal(result.skipped, true)
-  assert.equal(result.reason, 'vendor-host-mode')
+  assert.equal(result.reason, 'host-layer-active')
 
   const claimWrites = port.writes.filter(w => w.payload[1] === 0x06 && (w.payload[2] >> 4) === 0x05 && w.payload[3] === 0x01)
   assert.equal(claimWrites.length, 0)
@@ -1652,7 +1734,7 @@ test('Logitech driver maps an active profile location to its logical id', async 
   )
 })
 
-test('AuraController keeps a persistent vendor host-mode hint', async () => {
+test('AuraController keeps a persistent host-layer hint', async () => {
   const descriptor = {
     vendorId: 0x046d,
     productId: 0xc35b,
@@ -1679,7 +1761,7 @@ test('AuraController keeps a persistent vendor host-mode hint', async () => {
     },
     match: () => true,
     getLamps: () => [{ id: 0, zone: 'ambient', u: 0.5, v: 0.5 }],
-    async acquire() { return { skipped: true, reason: 'vendor-host-mode' } },
+    async acquire() { return { skipped: true, reason: 'host-layer-active' } },
     async render() {},
     async release() {},
   }
@@ -1708,7 +1790,7 @@ test('AuraController keeps a persistent vendor host-mode hint', async () => {
     assert.equal(snap.connected, false)
     assert.equal(snap.detected, true)
     assert.equal(snap.vendorYielded, true)
-    assert.equal(snap.vendorYield.reason, 'vendor-host-mode')
+    assert.equal(snap.vendorYield.reason, 'host-layer-active')
     assert.equal(snap.vendorYield.displayName, 'Skip Driver')
     assert.equal(port.closed, true)
   } finally {

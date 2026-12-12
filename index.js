@@ -734,7 +734,7 @@ export function apply(ctx, rawConfig) {
           const errText = v.host?.lastError ? ` | err=${v.host.lastError}` : ''
           const vend = v.host?.vendorYield
           const yieldText = vend
-            ? ` | skipped: ${vend.displayName || 'device'} (${vend.reason === 'vendor-host-mode' ? 'G HUB software mode' : vend.reason})`
+            ? ` | skipped: ${vend.displayName || 'device'} (${vend.reason === 'host-layer-active' ? 'host lighting layer active' : vend.reason})`
             : ''
           return [{
             type: 'text',

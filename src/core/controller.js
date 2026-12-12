@@ -614,6 +614,8 @@ export class AuraController {
       : 1
     const renderOptions = {
       ...options,
+      preview: Boolean(this.previewProgram && nowMs < this.previewUntilMs),
+      flash: program?.flash?.kind ?? null,
       flowPhase,
       takeoverGain,
       // While the cold takeover ramp is still running, do not additionally fade
@@ -634,7 +636,7 @@ export class AuraController {
     // `busy` is always cleared and the error path below always runs. The raw
     // promise is retained so a release can wait for this exact write to settle.
     const write = (async () => {
-      await sink.driver.render(sink.session, sink.currentBuf)
+      await sink.driver.render(sink.session, sink.currentBuf, renderOptions)
     })()
     sink.pendingWrite = write
     write.then(() => {

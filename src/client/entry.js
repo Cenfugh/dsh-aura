@@ -49,8 +49,8 @@ const DICT_ZH = {
   channelWebHidIdle: '浏览器 WebHID 已就绪 — 当前空闲已归还板载灯效',
   channelStandby: '等待设备接入（若使用远程 SSH，可点击右侧授权本地浏览器键盘）',
   channelPaused: '同步已暂停，硬件保持原生板载灯效',
-  channelVendorHost: 'G HUB 软件模式：已跳过接管',
-  vendorHostModeHint: 'G HUB 正在软件模式下控制灯光，dsh-aura 已跳过接管。切到板载内存模式后即可使用。',
+  channelVendorHost: 'Host 灯光层被占用：已跳过接管',
+  vendorHostModeHint: 'Host 灯光层正被占用（G HUB 或另一个进程），dsh-aura 已跳过接管。切到板载模式后即可使用。',
   vendorProfileHint: '已跳过接管：无法读取键盘的板载 profile。',
   vendorModeHint: '已跳过接管：无法读取键盘的灯光模式。',
   webhidPairBtn: '授权浏览器 WebHID 键盘',
@@ -120,8 +120,8 @@ const DICT_EN = {
   channelWebHidIdle: 'Browser WebHID ready — onboard lighting active while idle',
   channelStandby: 'Standby — plug in a supported keyboard or pair via WebHID for remote SSH hosts',
   channelPaused: 'Sync paused — keyboard retains native onboard lighting',
-  channelVendorHost: 'G HUB software mode: takeover skipped',
-  vendorHostModeHint: 'G HUB is controlling lighting in software mode, so dsh-aura skipped takeover. Switch the keyboard to onboard memory to enable it.',
+  channelVendorHost: 'Host lighting layer active: takeover skipped',
+  vendorHostModeHint: 'The host lighting layer is owned by G HUB or another process, so dsh-aura skipped takeover. Switch the keyboard to onboard mode to enable it.',
   vendorProfileHint: 'Takeover skipped: could not read the keyboard onboard profile.',
   vendorModeHint: 'Takeover skipped: could not read the keyboard lighting mode.',
   webhidPairBtn: 'Pair via Browser WebHID',
@@ -835,7 +835,7 @@ function createAuraSettingsPage(store, t) {
           : null,
         vendorYield
           ? h('div', { className: 'dsh-aura-device-list dsh-aura-vendor-hint' },
-              t(vendorYield.reason === 'vendor-host-mode'
+              t(vendorYield.reason === 'host-layer-active'
                 ? 'vendorHostModeHint'
                 : vendorYield.reason === 'profile-unreadable'
                   ? 'vendorProfileHint'
