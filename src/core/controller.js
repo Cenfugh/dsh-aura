@@ -20,6 +20,9 @@ import {
 } from './lighting.js'
 
 const RESCAN_COOLDOWN_MS = 2500
+/** When the vendor app owns the host lighting layer, back off instead of
+ *  reopening/reading the device on every tick. */
+const VENDOR_YIELD_COOLDOWN_MS = 10000
 const PREVIEW_MIN_MS = 500
 const PREVIEW_MAX_MS = 15000
 /** Keep the HID handle warm for a beat after the last activity so the next
@@ -143,6 +146,8 @@ export class AuraController {
     this.currentIntervalMs = 0
     this.lastScanAt = 0
     this.lastLiveAtMs = 0
+    this.vendorYieldUntilMs = 0
+    this.vendorYield = null
     this.releaseTask = null
     this.scanPromise = null
     this.disposed = false
@@ -254,6 +259,8 @@ export class AuraController {
     return {
       connected: this.sinks.size > 0,
       detected: devices.length > 0,
+      vendorYield: this.vendorYield,
+      vendorYielded: Boolean(this.vendorYield),
       devices,
       renderIntervalMs: this.currentIntervalMs,
       lighting: snapshotFromProgram(program, now),
@@ -282,6 +289,8 @@ export class AuraController {
       this.previewUntilMs = 0
       this.previewRetireProgram = null
       this.previewRetireUntilMs = 0
+      this.vendorYield = null
+      this.vendorYieldUntilMs = 0
       await this.releaseAll()
       this._notify()
       return
@@ -291,6 +300,7 @@ export class AuraController {
       await this.releaseAll()
     }
 
+    this.vendorYieldUntilMs = 0
     this._reconcileLoop()
     this._notify()
   }
@@ -310,6 +320,7 @@ export class AuraController {
   preview(kind, durationMs = 3500) {
     const clampedMs = Math.max(PREVIEW_MIN_MS, Math.min(PREVIEW_MAX_MS, Number(durationMs) || 3500))
     const now = Date.now()
+    this.vendorYieldUntilMs = 0
     if (this._previewTimer) clearTimeout(this._previewTimer)
     this.previewRetireProgram = null
     this.previewRetireUntilMs = 0
@@ -468,6 +479,10 @@ export class AuraController {
 
     const detectedChanged = JSON.stringify(nextDetected) !== JSON.stringify(this.detectedDevices)
     this.detectedDevices = nextDetected
+    if (nextDetected.length === 0) {
+      this.vendorYield = null
+      this.vendorYieldUntilMs = 0
+    }
 
     const currentKeys = new Set(matchedPairs.map(pair => pair.candidate.key))
     let sinksChanged = false
@@ -490,6 +505,22 @@ export class AuraController {
         try {
           port = await candidate.open()
           const session = await driver.acquire(port, zoneSet)
+          if (session?.skipped) {
+            // The driver declined (vendor app owns the host lighting layer).
+            // Keep the device visible and remember the reason so the UI can
+            // explain why dsh-aura is not taking over.
+            try { await port.close() } catch { /* already closed */ }
+            this.vendorYield = {
+              reason: session.reason,
+              driverId: driver.id,
+              displayName: driver.displayName,
+              productName: candidate.descriptor.productName,
+              at: Date.now(),
+            }
+            this.vendorYieldUntilMs = Date.now() + VENDOR_YIELD_COOLDOWN_MS
+            continue
+          }
+          this.vendorYield = null
           this.sinks.set(candidate.key, {
             key: candidate.key,
             identity,
@@ -539,6 +570,9 @@ export class AuraController {
 
   async _tick() {
     const nowMs = Date.now()
+    // A vendor skip must not freeze rendering of other devices that already
+    // have a sink; it only suppresses acquisition while no sink is active.
+    if (this.sinks.size === 0 && nowMs < this.vendorYieldUntilMs) return
     if (!this.shouldOwnHardware(nowMs)) {
       this._reconcileLoop(nowMs)
       return

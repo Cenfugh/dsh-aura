@@ -708,6 +708,7 @@ function steadyFps() {
 
 // src/core/controller.js
 var RESCAN_COOLDOWN_MS = 2500;
+var VENDOR_YIELD_COOLDOWN_MS = 1e4;
 var PREVIEW_MIN_MS = 500;
 var PREVIEW_MAX_MS = 15e3;
 var DEFAULT_IDLE_HOLD_MS = 3e3;
@@ -806,6 +807,8 @@ var AuraController = class {
     this.currentIntervalMs = 0;
     this.lastScanAt = 0;
     this.lastLiveAtMs = 0;
+    this.vendorYieldUntilMs = 0;
+    this.vendorYield = null;
     this.releaseTask = null;
     this.scanPromise = null;
     this.disposed = false;
@@ -909,6 +912,8 @@ var AuraController = class {
     return {
       connected: this.sinks.size > 0,
       detected: devices.length > 0,
+      vendorYield: this.vendorYield,
+      vendorYielded: Boolean(this.vendorYield),
       devices,
       renderIntervalMs: this.currentIntervalMs,
       lighting: snapshotFromProgram(program, now),
@@ -935,6 +940,8 @@ var AuraController = class {
       this.previewUntilMs = 0;
       this.previewRetireProgram = null;
       this.previewRetireUntilMs = 0;
+      this.vendorYield = null;
+      this.vendorYieldUntilMs = 0;
       await this.releaseAll();
       this._notify();
       return;
@@ -942,6 +949,7 @@ var AuraController = class {
     if (wasEnabled && (prevZones !== this.config.zones.join(",") || prevDriver !== this.config.driverId)) {
       await this.releaseAll();
     }
+    this.vendorYieldUntilMs = 0;
     this._reconcileLoop();
     this._notify();
   }
@@ -958,6 +966,7 @@ var AuraController = class {
   preview(kind, durationMs = 3500) {
     const clampedMs = Math.max(PREVIEW_MIN_MS, Math.min(PREVIEW_MAX_MS, Number(durationMs) || 3500));
     const now = Date.now();
+    this.vendorYieldUntilMs = 0;
     if (this._previewTimer) clearTimeout(this._previewTimer);
     this.previewRetireProgram = null;
     this.previewRetireUntilMs = 0;
@@ -1099,6 +1108,10 @@ var AuraController = class {
     }
     const detectedChanged = JSON.stringify(nextDetected) !== JSON.stringify(this.detectedDevices);
     this.detectedDevices = nextDetected;
+    if (nextDetected.length === 0) {
+      this.vendorYield = null;
+      this.vendorYieldUntilMs = 0;
+    }
     const currentKeys = new Set(matchedPairs.map((pair) => pair.candidate.key));
     let sinksChanged = false;
     if (this.shouldOwnHardware()) {
@@ -1124,6 +1137,22 @@ var AuraController = class {
         try {
           port = await candidate.open();
           const session = await driver.acquire(port, zoneSet);
+          if (session?.skipped) {
+            try {
+              await port.close();
+            } catch {
+            }
+            this.vendorYield = {
+              reason: session.reason,
+              driverId: driver.id,
+              displayName: driver.displayName,
+              productName: candidate.descriptor.productName,
+              at: Date.now()
+            };
+            this.vendorYieldUntilMs = Date.now() + VENDOR_YIELD_COOLDOWN_MS;
+            continue;
+          }
+          this.vendorYield = null;
           this.sinks.set(candidate.key, {
             key: candidate.key,
             identity,
@@ -1171,6 +1200,7 @@ var AuraController = class {
   }
   async _tick() {
     const nowMs = Date.now();
+    if (this.sinks.size === 0 && nowMs < this.vendorYieldUntilMs) return;
     if (!this.shouldOwnHardware(nowMs)) {
       this._reconcileLoop(nowMs);
       return;
@@ -3189,6 +3219,422 @@ var melgeek_made90_default = {
   ]
 };
 
+// src/core/drivers/logitech-hidpp.js
+var LOGITECH_VENDOR_ID = 1133;
+var LOGITECH_PRO_X_TKL_RAPID_PID = 50011;
+var HIDPP_USAGE_PAGE = 65280;
+var HIDPP_USAGE = 1;
+var HIDPP_SHORT_REPORT_ID = 16;
+var HIDPP_LONG_REPORT_ID = 17;
+var HIDPP_DEVICE_INDEX = 255;
+var HIDPP_FEATURE_ROOT = 0;
+var HIDPP_FEATURE_RGB_EFFECTS = 32881;
+var HIDPP_FEATURE_PROFILE_MANAGEMENT = 33025;
+var HIDPP_FN_GET_INFO = 0;
+var HIDPP_FN_SET_EFFECT = 1;
+var HIDPP_FN_SW_CONTROL = 5;
+var HIDPP_FN_PROFILE_MODE = 6;
+var HIDPP_FN_POWER_MODE = 8;
+var HIDPP_MODE_HOST = 5;
+var HIDPP_MODE_FIRMWARE = 3;
+var HIDPP_STATIC_EFFECT_ID = 1;
+var HIDPP_PROFILE_DIR_ADDR = 0;
+var HIDPP_PROFILE_DIR_SIZE = 56;
+var HIDPP_PROFILE_FN_LOAD = 8;
+var HIDPP_PROFILE_FN_CONFIGURE = 9;
+var HIDPP_PROFILE_FN_READ_BUFFER = 12;
+var HIDPP_PROFILE_TYPE_LIGHTING = 33025;
+var crc32Table = null;
+function crc32Ieee(bytes) {
+  if (!crc32Table) {
+    crc32Table = new Uint32Array(256);
+    for (let i = 0; i < 256; i++) {
+      let c = i;
+      for (let k = 0; k < 8; k++) {
+        c = c & 1 ? 3988292384 ^ c >>> 1 : c >>> 1;
+      }
+      crc32Table[i] = c >>> 0;
+    }
+  }
+  let crc = 4294967295;
+  for (let i = 0; i < bytes.length; i++) {
+    crc = crc32Table[(crc ^ bytes[i]) & 255] ^ crc >>> 8;
+  }
+  return (crc ^ 4294967295) >>> 0;
+}
+var HIDPP_STATIC_FIXED_COLOR = 2;
+function encodeHidppPayload(featureIndex, functionId, swId, params = []) {
+  const payload = new Uint8Array(3 + params.length);
+  payload[0] = HIDPP_DEVICE_INDEX;
+  payload[1] = featureIndex & 255;
+  payload[2] = (functionId & 15) << 4 | swId & 15;
+  payload.set(params, 3);
+  return payload;
+}
+function normalizeHidppReport(report) {
+  if (!report || report.length < 4) return null;
+  if (report[0] === HIDPP_SHORT_REPORT_ID || report[0] === HIDPP_LONG_REPORT_ID) {
+    return report.subarray(1);
+  }
+  return report;
+}
+function staticEffectArgs(staticEffectIndex, r, g, b) {
+  const args = new Uint8Array(16);
+  args[0] = 0;
+  args[1] = staticEffectIndex & 255;
+  args[2] = r & 255;
+  args[3] = g & 255;
+  args[4] = b & 255;
+  args[5] = r || g || b ? HIDPP_STATIC_FIXED_COLOR : 0;
+  args[12] = 1;
+  return args;
+}
+async function request(session, reportId, featureIndex, functionId, params, timeoutMs = 300) {
+  session.swId = session.swId % 8 + 1;
+  const swId = session.swId;
+  await session.port.writeOutput(reportId, encodeHidppPayload(featureIndex, functionId, swId, params));
+  const deadline = Date.now() + timeoutMs;
+  while (true) {
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) return null;
+    const report = await session.port.readInput(Math.min(remaining, 100));
+    const response = normalizeHidppReport(report);
+    if (!response) continue;
+    if (response[0] !== HIDPP_DEVICE_INDEX) continue;
+    if (response[1] !== featureIndex) continue;
+    if (response[2] >> 4 !== (functionId & 15)) continue;
+    if ((response[2] & 15) !== swId) continue;
+    return response;
+  }
+}
+async function drainInput(port, budgetMs = 60) {
+  const deadline = Date.now() + budgetMs;
+  while (Date.now() < deadline) {
+    const report = await port.readInput(10);
+    if (!report) return;
+  }
+}
+async function findFeatureIndex(session, featureId) {
+  const params = new Uint8Array([featureId >> 8 & 255, featureId & 255, 0]);
+  const response = await request(session, HIDPP_SHORT_REPORT_ID, HIDPP_FEATURE_ROOT, 0, params);
+  return response ? response[3] : 0;
+}
+async function readSwControl(session) {
+  const response = await request(
+    session,
+    HIDPP_SHORT_REPORT_ID,
+    session.featureIndex,
+    HIDPP_FN_SW_CONTROL,
+    new Uint8Array([0, 0, 0])
+  );
+  if (!response) return { control: 0, events: 0 };
+  return { control: response[4], events: response[5] };
+}
+async function writeSwControl(session, control, events) {
+  const response = await request(
+    session,
+    HIDPP_SHORT_REPORT_ID,
+    session.featureIndex,
+    HIDPP_FN_SW_CONTROL,
+    new Uint8Array([1, control & 255, events & 255])
+  );
+  return Boolean(response);
+}
+async function setPowerMode(session, mode) {
+  await request(
+    session,
+    HIDPP_SHORT_REPORT_ID,
+    session.featureIndex,
+    HIDPP_FN_POWER_MODE,
+    new Uint8Array([1, mode & 255, 0])
+  );
+}
+async function setProfileMode(session, mode) {
+  if (!session.profileIndex) return;
+  await request(
+    session,
+    HIDPP_SHORT_REPORT_ID,
+    session.profileIndex,
+    HIDPP_FN_PROFILE_MODE,
+    new Uint8Array([mode & 255, 0, 0])
+  );
+}
+async function readProfileMode(session) {
+  if (!session.profileIndex) return null;
+  const response = await request(
+    session,
+    HIDPP_SHORT_REPORT_ID,
+    session.profileIndex,
+    HIDPP_FN_PROFILE_MODE,
+    new Uint8Array([0, 0, 0])
+  );
+  if (!response) return null;
+  return { mode: response[3], activeHi: response[4], activeLo: response[5] };
+}
+async function readProfileFile(session, address, size) {
+  const args = new Uint8Array(16);
+  args[0] = address >> 8 & 255;
+  args[1] = address & 255;
+  args[2] = size >> 8 & 255;
+  args[3] = size & 255;
+  const load = await request(
+    session,
+    HIDPP_LONG_REPORT_ID,
+    session.profileIndex,
+    HIDPP_PROFILE_FN_LOAD,
+    args
+  );
+  if (!load) return null;
+  const out = new Uint8Array(size);
+  for (let offset = 0; offset < size; offset += 16) {
+    const response = await request(
+      session,
+      HIDPP_SHORT_REPORT_ID,
+      session.profileIndex,
+      HIDPP_PROFILE_FN_READ_BUFFER,
+      new Uint8Array([offset >> 8 & 255, offset & 255, 0])
+    );
+    if (!response) return null;
+    const chunk = response.subarray(3, 19);
+    out.set(chunk.subarray(0, Math.min(16, size - offset)), offset);
+  }
+  return out;
+}
+function validateProfileDirectory(dir, size) {
+  if (!dir || dir.length < size || size < 6) return 0;
+  const count = dir[4];
+  if (!count || count > 24) return 0;
+  if (5 + count * 10 + 1 !== size) return 0;
+  if (dir[size - 1] !== 255) return 0;
+  const expected = (dir[0] << 24 | dir[1] << 16 | dir[2] << 8 | dir[3]) >>> 0;
+  if (crc32Ieee(dir.subarray(4, size)) !== expected) return 0;
+  return count;
+}
+async function readUserProfile(session, activeId) {
+  let dir = await readProfileFile(session, HIDPP_PROFILE_DIR_ADDR, HIDPP_PROFILE_DIR_SIZE);
+  let count = dir ? validateProfileDirectory(dir, HIDPP_PROFILE_DIR_SIZE) : 0;
+  if (!count) {
+    const head = await readProfileFile(session, HIDPP_PROFILE_DIR_ADDR, 16);
+    if (!head) return null;
+    const headerCount = head[4];
+    if (!headerCount || headerCount > 24) return null;
+    const size = 5 + headerCount * 10 + 1;
+    dir = await readProfileFile(session, HIDPP_PROFILE_DIR_ADDR, size);
+    count = dir ? validateProfileDirectory(dir, size) : 0;
+  }
+  if (!count) return null;
+  const profiles = [];
+  for (let i = 0; i < count; i++) {
+    const offset = 5 + i * 10;
+    if (offset + 10 > dir.length) break;
+    const id = dir[offset];
+    const type = dir[offset + 1] << 8 | dir[offset + 2];
+    const length = dir[offset + 4];
+    const crc = (dir[offset + 5] << 24 | dir[offset + 6] << 16 | dir[offset + 7] << 8 | dir[offset + 8]) >>> 0;
+    const location = dir[offset + 9];
+    if (type === HIDPP_PROFILE_TYPE_LIGHTING) profiles.push({ id, location, length, crc });
+  }
+  return profiles.find((profile) => profile.id === activeId || profile.location === activeId) || null;
+}
+async function activateProfile(session, profile) {
+  if (!session.profileIndex || !profile) return;
+  const args = new Uint8Array(16);
+  args[0] = 129;
+  args[1] = 1;
+  args[2] = 1;
+  args[3] = 0;
+  args[4] = profile.id & 255;
+  args[5] = 0;
+  args[6] = profile.length & 255;
+  args[7] = profile.crc >>> 24 & 255;
+  args[8] = profile.crc >>> 16 & 255;
+  args[9] = profile.crc >>> 8 & 255;
+  args[10] = profile.crc & 255;
+  await request(session, HIDPP_LONG_REPORT_ID, session.profileIndex, HIDPP_PROFILE_FN_CONFIGURE, args);
+}
+async function findStaticEffectIndex(session) {
+  const cluster = await request(
+    session,
+    HIDPP_SHORT_REPORT_ID,
+    session.featureIndex,
+    HIDPP_FN_GET_INFO,
+    new Uint8Array([0, 255, 0])
+  );
+  const effects = cluster ? cluster[7] : 0;
+  for (let effectIndex = 0; effectIndex < Math.min(effects, 16); effectIndex++) {
+    const info = await request(
+      session,
+      HIDPP_SHORT_REPORT_ID,
+      session.featureIndex,
+      HIDPP_FN_GET_INFO,
+      new Uint8Array([0, effectIndex, 0])
+    );
+    if (!info) continue;
+    const effectId = info[5] << 8 | info[6];
+    if (effectId === HIDPP_STATIC_EFFECT_ID) return effectIndex;
+  }
+  return 1;
+}
+async function writeStatic(session, r, g, b) {
+  const swId = 15;
+  const args = staticEffectArgs(session.staticEffectIndex, r, g, b);
+  await session.port.writeOutput(
+    HIDPP_LONG_REPORT_ID,
+    encodeHidppPayload(session.featureIndex, HIDPP_FN_SET_EFFECT, swId, args)
+  );
+}
+async function writeStaticAndWait(session, r, g, b) {
+  const args = staticEffectArgs(session.staticEffectIndex, r, g, b);
+  await request(session, HIDPP_LONG_REPORT_ID, session.featureIndex, HIDPP_FN_SET_EFFECT, args);
+}
+function createLogitechHidppDriver() {
+  const lamps = Object.freeze([
+    Object.freeze({ id: 0, zone: "ambient", u: 0.5, v: 0.5 })
+  ]);
+  return {
+    id: "logitech-hidpp",
+    displayName: "Logitech G PRO X TKL RAPID",
+    // Hardware smoke-tested on macOS: onboard-mode gating, static colour,
+    // fn9 profile restore, and host-mode skip.
+    verified: true,
+    filters: [{
+      vendorId: LOGITECH_VENDOR_ID,
+      productId: LOGITECH_PRO_X_TKL_RAPID_PID,
+      usagePage: HIDPP_USAGE_PAGE,
+      usage: HIDPP_USAGE,
+      linuxInterface: 2
+    }],
+    capabilities: {
+      zones: ["ambient"],
+      defaultZones: ["ambient"],
+      color: true,
+      layout: "point",
+      motions: ["steady", "breath"],
+      flowStyles: [],
+      maxFps: 15,
+      keepAliveMs: null
+    },
+    presentation: {
+      defaultColorMode: "state",
+      defaultMotion: "breath",
+      defaultSingleColor: "#FFD9A0"
+    },
+    match(desc) {
+      if (!desc) return false;
+      if (desc.vendorId !== LOGITECH_VENDOR_ID || desc.productId !== LOGITECH_PRO_X_TKL_RAPID_PID) {
+        return false;
+      }
+      if (desc.usagePage === HIDPP_USAGE_PAGE && desc.usage === HIDPP_USAGE) return true;
+      return desc.usagePage === 0 && desc.interfaceNumber === 2;
+    },
+    getLamps() {
+      return lamps;
+    },
+    async acquire(port) {
+      const session = {
+        port,
+        swId: 0,
+        featureIndex: 0,
+        profileIndex: 0,
+        staticEffectIndex: 1,
+        previous: { control: 0, events: 0 },
+        vendorProfile: null,
+        lastRgb: null,
+        lastWriteAt: 0
+      };
+      let claimed = false;
+      try {
+        await drainInput(port);
+        session.featureIndex = await findFeatureIndex(session, HIDPP_FEATURE_RGB_EFFECTS);
+        if (!session.featureIndex) {
+          throw new Error("Logitech keyboard does not expose RGB_EFFECTS (0x8071)");
+        }
+        session.profileIndex = await findFeatureIndex(session, HIDPP_FEATURE_PROFILE_MANAGEMENT);
+        session.previous = await readSwControl(session);
+        const mode = await readProfileMode(session);
+        if (!mode) return { skipped: true, reason: "mode-unreadable" };
+        if (mode.mode === 0) return { skipped: true, reason: "vendor-host-mode" };
+        const vendorProfile = await readUserProfile(session, mode.activeLo);
+        if (!vendorProfile) return { skipped: true, reason: "profile-unreadable" };
+        session.vendorProfile = vendorProfile;
+        session.staticEffectIndex = await findStaticEffectIndex(session);
+        const control = session.previous.control || 3;
+        const events = session.previous.control ? session.previous.events : 0;
+        if (!await writeSwControl(session, control, events)) {
+          throw new Error("Logitech keyboard did not acknowledge software control");
+        }
+        claimed = true;
+        await setPowerMode(session, 1);
+        await setProfileMode(session, HIDPP_MODE_HOST);
+        return session;
+      } catch (err) {
+        if (claimed) {
+          try {
+            await writeStaticAndWait(session, 0, 0, 0);
+            await writeSwControl(session, 0, 0);
+            try {
+              await setProfileMode(session, HIDPP_MODE_FIRMWARE);
+            } catch {
+            }
+            try {
+              await activateProfile(session, session.vendorProfile);
+            } catch {
+            }
+            if (session.previous.control) {
+              await writeSwControl(session, session.previous.control, session.previous.events);
+            }
+          } catch {
+          }
+        }
+        throw err;
+      }
+    },
+    async render(session, rgbBuffer) {
+      if (!session || !rgbBuffer || rgbBuffer.length < 3) return;
+      const r = rgbBuffer[0];
+      const g = rgbBuffer[1];
+      const b = rgbBuffer[2];
+      const now = Date.now();
+      const last = session.lastRgb;
+      if (last && now - session.lastWriteAt < 40 && Math.abs(r - last[0]) <= 2 && Math.abs(g - last[1]) <= 2 && Math.abs(b - last[2]) <= 2) {
+        return;
+      }
+      await writeStatic(session, r, g, b);
+      session.lastRgb = [r, g, b];
+      session.lastWriteAt = now;
+    },
+    async release(session) {
+      if (!session) return;
+      const { port } = session;
+      try {
+        await writeStaticAndWait(session, 0, 0, 0);
+      } catch {
+      }
+      try {
+        await writeSwControl(session, 0, 0);
+        if (session.profileIndex) {
+          try {
+            await setProfileMode(session, HIDPP_MODE_FIRMWARE);
+          } catch {
+          }
+        }
+        try {
+          await activateProfile(session, session.vendorProfile);
+        } catch {
+        }
+        if (session.previous.control) {
+          await writeSwControl(session, session.previous.control, session.previous.events);
+        }
+      } catch {
+      }
+      try {
+        await port.close();
+      } catch {
+      }
+    }
+  };
+}
+
 // src/core/drivers/melgeek-hive.js
 var MELGEEK_RAW_USAGE_PAGE = 65376;
 var MELGEEK_RAW_USAGE = 97;
@@ -3600,6 +4046,7 @@ var DriverRegistry = class {
 function createDefaultDriverRegistry() {
   return new DriverRegistry([
     createMelgeekHiveDriver(melgeek_made90_default),
+    createLogitechHidppDriver(),
     createQmkViaDriver({ excludedVendorIds: [melgeek_made90_default.vendorId] })
   ]);
 }
@@ -3806,6 +4253,10 @@ var DICT_ZH = {
   channelWebHidIdle: "\u6D4F\u89C8\u5668 WebHID \u5DF2\u5C31\u7EEA \u2014 \u5F53\u524D\u7A7A\u95F2\u5DF2\u5F52\u8FD8\u677F\u8F7D\u706F\u6548",
   channelStandby: "\u7B49\u5F85\u8BBE\u5907\u63A5\u5165\uFF08\u82E5\u4F7F\u7528\u8FDC\u7A0B SSH\uFF0C\u53EF\u70B9\u51FB\u53F3\u4FA7\u6388\u6743\u672C\u5730\u6D4F\u89C8\u5668\u952E\u76D8\uFF09",
   channelPaused: "\u540C\u6B65\u5DF2\u6682\u505C\uFF0C\u786C\u4EF6\u4FDD\u6301\u539F\u751F\u677F\u8F7D\u706F\u6548",
+  channelVendorHost: "G HUB \u8F6F\u4EF6\u6A21\u5F0F\uFF1A\u5DF2\u8DF3\u8FC7\u63A5\u7BA1",
+  vendorHostModeHint: "G HUB \u6B63\u5728\u8F6F\u4EF6\u6A21\u5F0F\u4E0B\u63A7\u5236\u706F\u5149\uFF0Cdsh-aura \u5DF2\u8DF3\u8FC7\u63A5\u7BA1\u3002\u5207\u5230\u677F\u8F7D\u5185\u5B58\u6A21\u5F0F\u540E\u5373\u53EF\u4F7F\u7528\u3002",
+  vendorProfileHint: "\u5DF2\u8DF3\u8FC7\u63A5\u7BA1\uFF1A\u65E0\u6CD5\u8BFB\u53D6\u952E\u76D8\u7684\u677F\u8F7D profile\u3002",
+  vendorModeHint: "\u5DF2\u8DF3\u8FC7\u63A5\u7BA1\uFF1A\u65E0\u6CD5\u8BFB\u53D6\u952E\u76D8\u7684\u706F\u5149\u6A21\u5F0F\u3002",
   webhidPairBtn: "\u6388\u6743\u6D4F\u89C8\u5668 WebHID \u952E\u76D8",
   rescanBtn: "\u91CD\u65B0\u626B\u63CF",
   insecureHint: "\u5F53\u524D\u9875\u9762\u975E\u5B89\u5168\u4E0A\u4E0B\u6587\uFF08\u975E localhost / HTTPS\uFF09\uFF0C\u6D4F\u89C8\u5668\u5DF2\u7981\u7528 WebHID\uFF1BSSH \u8FDC\u7A0B\u8BF7\u4F7F\u7528\u7AEF\u53E3\u8F6C\u53D1\u8BBF\u95EE 127.0.0.1\u3002",
@@ -3872,6 +4323,10 @@ var DICT_EN = {
   channelWebHidIdle: "Browser WebHID ready \u2014 onboard lighting active while idle",
   channelStandby: "Standby \u2014 plug in a supported keyboard or pair via WebHID for remote SSH hosts",
   channelPaused: "Sync paused \u2014 keyboard retains native onboard lighting",
+  channelVendorHost: "G HUB software mode: takeover skipped",
+  vendorHostModeHint: "G HUB is controlling lighting in software mode, so dsh-aura skipped takeover. Switch the keyboard to onboard memory to enable it.",
+  vendorProfileHint: "Takeover skipped: could not read the keyboard onboard profile.",
+  vendorModeHint: "Takeover skipped: could not read the keyboard lighting mode.",
   webhidPairBtn: "Pair via Browser WebHID",
   rescanBtn: "Rescan",
   insecureHint: "WebHID requires a secure context (127.0.0.1 / localhost / HTTPS). Use SSH local port forwarding for remote Linux hosts.",
@@ -4026,6 +4481,9 @@ var STYLES = `
   margin-top: 8px;
   font-size: 12px;
   color: var(--dsw-alias-state-error-primary);
+}
+.dsh-aura-vendor-hint {
+  color: var(--dsw-alias-state-warn-primary);
 }
 .dsh-aura-row {
   display: flex;
@@ -4368,9 +4826,11 @@ function createAuraSettingsPage(store, t) {
     const webConnected = Boolean(webSnapshot?.connected);
     const webDetected = Boolean(webSnapshot?.detected) || webConnected;
     const hostOwns = hostDetected && cfg.transportMode !== "webhid";
-    const isReady = cfg.enabled && (hostOwns || webDetected && cfg.transportMode !== "host");
+    const vendorYield = (hostOwns ? hostSnapshot?.host?.vendorYield : webSnapshot?.vendorYield) || null;
+    const isReady = cfg.enabled && !vendorYield && (hostOwns || webDetected && cfg.transportMode !== "host");
     let statusLabel = t("channelStandby");
     if (!cfg.enabled) statusLabel = t("channelPaused");
+    else if (vendorYield) statusLabel = t("channelVendorHost");
     else if (hostOwns) statusLabel = hostConnected ? t("channelHost") : t("channelHostIdle");
     else if (webDetected && cfg.transportMode !== "host") statusLabel = webConnected ? t("channelWebHidActive") : t("channelWebHidIdle");
     const activeDevices = hostOwns ? hostSnapshot?.host?.devices || [] : webSnapshot?.devices || [];
@@ -4546,6 +5006,11 @@ function createAuraSettingsPage(store, t) {
           activeDevices.map((d) => `${d.displayName} (${d.productName || "HID"}, ${d.lampCount} LEDs, ${d.colorMode || "auto"}/${d.motion || "auto"})`).join(" \xB7 ")
         ) : null,
         activeDevice?.fallback ? h("div", { className: "dsh-aura-device-list" }, `Fallback: ${activeDevice.fallback}`) : null,
+        vendorYield ? h(
+          "div",
+          { className: "dsh-aura-device-list dsh-aura-vendor-hint" },
+          t(vendorYield.reason === "vendor-host-mode" ? "vendorHostModeHint" : vendorYield.reason === "profile-unreadable" ? "vendorProfileHint" : "vendorModeHint")
+        ) : null,
         !webHidSupport.supported && webHidSupport.reason === "insecure-context" && !hostOwns && cfg.transportMode !== "host" ? h("div", { className: "dsh-aura-device-list" }, t("insecureHint")) : null,
         !webHidSupport.supported && webHidSupport.reason === "no-webhid-api" && !hostOwns && cfg.transportMode !== "host" ? h("div", { className: "dsh-aura-device-list" }, t("noWebHidHint")) : null,
         cfg.transportMode === "host" && hostSnapshot && !hostSnapshot.nodeHidReady ? h("div", { className: "dsh-aura-device-list" }, t("noNodeHidHint")) : null,

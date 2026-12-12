@@ -49,6 +49,10 @@ const DICT_ZH = {
   channelWebHidIdle: '浏览器 WebHID 已就绪 — 当前空闲已归还板载灯效',
   channelStandby: '等待设备接入（若使用远程 SSH，可点击右侧授权本地浏览器键盘）',
   channelPaused: '同步已暂停，硬件保持原生板载灯效',
+  channelVendorHost: 'G HUB 软件模式：已跳过接管',
+  vendorHostModeHint: 'G HUB 正在软件模式下控制灯光，dsh-aura 已跳过接管。切到板载内存模式后即可使用。',
+  vendorProfileHint: '已跳过接管：无法读取键盘的板载 profile。',
+  vendorModeHint: '已跳过接管：无法读取键盘的灯光模式。',
   webhidPairBtn: '授权浏览器 WebHID 键盘',
   rescanBtn: '重新扫描',
   insecureHint: '当前页面非安全上下文（非 localhost / HTTPS），浏览器已禁用 WebHID；SSH 远程请使用端口转发访问 127.0.0.1。',
@@ -116,6 +120,10 @@ const DICT_EN = {
   channelWebHidIdle: 'Browser WebHID ready — onboard lighting active while idle',
   channelStandby: 'Standby — plug in a supported keyboard or pair via WebHID for remote SSH hosts',
   channelPaused: 'Sync paused — keyboard retains native onboard lighting',
+  channelVendorHost: 'G HUB software mode: takeover skipped',
+  vendorHostModeHint: 'G HUB is controlling lighting in software mode, so dsh-aura skipped takeover. Switch the keyboard to onboard memory to enable it.',
+  vendorProfileHint: 'Takeover skipped: could not read the keyboard onboard profile.',
+  vendorModeHint: 'Takeover skipped: could not read the keyboard lighting mode.',
   webhidPairBtn: 'Pair via Browser WebHID',
   rescanBtn: 'Rescan',
   insecureHint: 'WebHID requires a secure context (127.0.0.1 / localhost / HTTPS). Use SSH local port forwarding for remote Linux hosts.',
@@ -271,6 +279,9 @@ const STYLES = `
   margin-top: 8px;
   font-size: 12px;
   color: var(--dsw-alias-state-error-primary);
+}
+.dsh-aura-vendor-hint {
+  color: var(--dsw-alias-state-warn-primary);
 }
 .dsh-aura-row {
   display: flex;
@@ -630,10 +641,12 @@ function createAuraSettingsPage(store, t) {
     const webConnected = Boolean(webSnapshot?.connected)
     const webDetected = Boolean(webSnapshot?.detected) || webConnected
     const hostOwns = hostDetected && cfg.transportMode !== 'webhid'
-    const isReady = cfg.enabled && (hostOwns || (webDetected && cfg.transportMode !== 'host'))
+    const vendorYield = (hostOwns ? hostSnapshot?.host?.vendorYield : webSnapshot?.vendorYield) || null
+    const isReady = cfg.enabled && !vendorYield && (hostOwns || (webDetected && cfg.transportMode !== 'host'))
 
     let statusLabel = t('channelStandby')
     if (!cfg.enabled) statusLabel = t('channelPaused')
+    else if (vendorYield) statusLabel = t('channelVendorHost')
     else if (hostOwns) statusLabel = hostConnected ? t('channelHost') : t('channelHostIdle')
     else if (webDetected && cfg.transportMode !== 'host') statusLabel = webConnected ? t('channelWebHidActive') : t('channelWebHidIdle')
 
@@ -819,6 +832,14 @@ function createAuraSettingsPage(store, t) {
           : null,
         activeDevice?.fallback
           ? h('div', { className: 'dsh-aura-device-list' }, `Fallback: ${activeDevice.fallback}`)
+          : null,
+        vendorYield
+          ? h('div', { className: 'dsh-aura-device-list dsh-aura-vendor-hint' },
+              t(vendorYield.reason === 'vendor-host-mode'
+                ? 'vendorHostModeHint'
+                : vendorYield.reason === 'profile-unreadable'
+                  ? 'vendorProfileHint'
+                  : 'vendorModeHint'))
           : null,
         !webHidSupport.supported && webHidSupport.reason === 'insecure-context' && !hostOwns && cfg.transportMode !== 'host'
           ? h('div', { className: 'dsh-aura-device-list' }, t('insecureHint'))

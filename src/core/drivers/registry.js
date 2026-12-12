@@ -2,6 +2,7 @@
  * Built-in driver registry and WebHID/NodeHID filter aggregation.
  */
 import made90Profile from './profiles/melgeek-made90.json' with { type: 'json' }
+import { createLogitechHidppDriver } from './logitech-hidpp.js'
 import { createMelgeekHiveDriver } from './melgeek-hive.js'
 import { createQmkViaDriver } from './qmk-via.js'
 
@@ -77,6 +78,7 @@ export class DriverRegistry {
 export function createDefaultDriverRegistry() {
   return new DriverRegistry([
     createMelgeekHiveDriver(made90Profile),
+    createLogitechHidppDriver(),
     createQmkViaDriver({ excludedVendorIds: [made90Profile.vendorId] }),
   ])
 }

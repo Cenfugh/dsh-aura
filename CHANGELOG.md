@@ -4,7 +4,17 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Added
+
+- Logitech G PRO X TKL RAPID (`0x046D:0xC35B`) HID++ 2.0 driver: whole-keyboard single-colour status lighting through `0x8071`.
+- Logitech onboard-mode gating and profile restore: only take over while the keyboard runs its onboard profile, skip G HUB's host/software mode, and reactivate the saved onboard profile with `0x8101 fn9 Configure` on release so the onboard lighting returns.
+- Show a persistent "G HUB software mode: takeover skipped" hint in Settings and `aura_control status` when the keyboard is in vendor host mode (host and WebHID channels).
+- Open macOS vendor HID interfaces non-exclusively so G HUB keeps seeing the keyboard while dsh-aura owns it.
+
 ### Fixed
+
+- Harden Logitech profile discovery with a CRC32-validated user directory and a dynamic-length fallback, so a torn or resized directory is skipped instead of activating a wrong profile.
+- Keep the vendor-yield cooldown from freezing rendering of other devices that already have an active sink.
 
 - Report configuration persistence truthfully: return `queued` until `configEditor.edit` resolves, surface editor rejections and a `persist` status block, retry transient write failures, and keep pending writes across disable/reload.
 - Write only the fields changed during the current debounce window so an external edit made by another writer is not overwritten by the plugin's stale full snapshot.

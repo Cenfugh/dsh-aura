@@ -732,9 +732,13 @@ export function apply(ctx, rawConfig) {
             ? ` | dev0 frames=${first.frames ?? 0} range=${first.peakRange ? `[${first.peakRange.join('..')}]/${Math.round((first.peakWindowMs || 0) / 1000)}s` : '?'} breath=${first.breath ? `${first.breath.hz}Hz/${first.breath.amplitude}` : 'n/a'} age=${first.lastWriteAgeMs ?? '?'}ms interval=${v.host?.renderIntervalMs ?? '?'}ms`
             : ''
           const errText = v.host?.lastError ? ` | err=${v.host.lastError}` : ''
+          const vend = v.host?.vendorYield
+          const yieldText = vend
+            ? ` | skipped: ${vend.displayName || 'device'} (${vend.reason === 'vendor-host-mode' ? 'G HUB software mode' : vend.reason})`
+            : ''
           return [{
             type: 'text',
-            text: `Aura [${v.activeTransport}] renderer=${v.renderer || 'unknown'} base=${v.lighting?.base ?? 'off'} flash=${flash} brightness=${v.config?.brightness ?? 0}% fps=${v.config?.fps ?? 45} mode=${v.config?.colorMode || 'auto'}/${v.config?.motion || 'auto'} zones=${(v.config?.zones || []).join('+')} ${persistText} | host devices: ${devSummary}${diag}${errText}`,
+            text: `Aura [${v.activeTransport}] renderer=${v.renderer || 'unknown'} base=${v.lighting?.base ?? 'off'} flash=${flash} brightness=${v.config?.brightness ?? 0}% fps=${v.config?.fps ?? 45} mode=${v.config?.colorMode || 'auto'}/${v.config?.motion || 'auto'} zones=${(v.config?.zones || []).join('+')} ${persistText} | host devices: ${devSummary}${yieldText}${diag}${errText}`,
           }]
         },
       },

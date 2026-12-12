@@ -22,6 +22,7 @@
 - **可扩展硬件核心（`dsh-aura/core`）**：
   - 设备无关的 **2 × 3 灯效矩阵** —— `colorMode`（`single` / `state`）× `motion`（`steady` / `breath` / `flow`）。同一套语义程序可以渲染到 201 颗灯的矩阵灯箱、灯条或单灯 VIA 键盘。
   - 内置 **MelGeek MADE90** 驱动：2.4GHz 接收器（`0x3854:0x0303`）已通过硬件实测，可独立控制 **201 颗顶部氛围灯**，不影响按键背光。MADE90 有线模式走通用匹配，属于 best-effort。通用 **QMK / VIA** RGB Matrix 驱动覆盖其他键盘，但只做到协议层支持，未做硬件实测。
+  - 内置 **Logitech G PRO X TKL RAPID** 驱动（`0x046D:0xC35B`，HID++ 2.0）：整键盘单色状态灯，macOS 已通过真机 smoke；只在键盘板载模式接管，释放时用 fn9 恢复板载光效，G HUB 软件模式会跳过并提示，不要求退出 G HUB。
   - 新设备只需声明 `color` / `motions` / `flowStyles` / 灯区、灯珠几何和呈现默认值，不需要写状态机。
 
 ---
@@ -33,11 +34,23 @@
 | DSH | `>=0.2.2-rc.5 <0.3.0`；实测 `0.2.2-rc.5` |
 | Node（DSH Host） | `>=24.9.0`（DSH 自身要求） |
 | Node（仅 `dsh-aura/core`） | `>=20.10.0` |
-| 操作系统 | macOS：MADE90 2.4GHz 已实测。Linux：需要 `hidraw` + udev。Windows：node-hid 或 WebHID；HID 访问是独占的。 |
+| 操作系统 | macOS：MADE90 2.4GHz 与 Logitech G PRO X TKL RAPID 已实测。Linux：需要 `hidraw` + udev；Logitech 未真机验证。Windows：node-hid 或 WebHID；HID 访问是独占的，且 Logitech 的 HID++ short/long TLC 拆分尚未处理，暂不作为支持平台。 |
 | 浏览器 WebHID | 基于 Chromium 的 Chrome / Edge / Opera。Firefox 和 Safari 不提供 WebHID。 |
-| 硬件 | MADE90 2.4GHz：已验证。MADE90 有线：best-effort。QMK/VIA 通用驱动：协议层支持，未做硬件实测。 |
+| 硬件 | MADE90 2.4GHz：已验证。MADE90 有线：best-effort。Logitech G PRO X TKL RAPID：macOS 已验证（整键盘单色，G HUB 共存）；Linux 未实测，Windows 暂不支持。QMK/VIA 通用驱动：协议层支持，未做硬件实测。 |
 
 `dsh-aura` 仍处于 1.0 之前：配置和 `dsh-aura/core` API 可能在小版本之间变化。如果你把 core 嵌入自己的项目，建议锁定版本。
+
+---
+
+## Logitech G PRO X TKL RAPID 与 G HUB 共存
+
+G HUB 不需要退出。驱动以非独占方式打开厂商 HID 接口，G HUB 始终能看到键盘。它**只在键盘处于板载内存模式时接管**（`0x8101 fn6` 的 mode 非 0）；如果 G HUB 在软件模式（mode 0），驱动直接跳过，不碰 host lighting 层。接管时会记录当前板载 profile 的 id / length / crc，释放时先 `mode 3`，再用 **fn9 `Configure`** 重新激活该 profile，板载光效就会恢复。
+
+- 已验证：macOS + G HUB 2026.8，`0x046D:0xC35B`；板载模式接管 + fn9 恢复；软件模式跳过，并在设置页 / `aura_control status` 显示“G HUB 软件模式：已跳过接管”的持久提示。
+- 平台范围：macOS 已验证；Linux 未真机验证；Windows 因 HID++ short/long TLC 拆分暂不支持。
+- 不读 G HUB 私有配置；只读键盘自己的 user directory / profile 描述符。
+- 只写 volatile 效果，不写键盘板载 Flash / NV 配置。
+- 目前 dsh-aura 的状态色是**整键盘单色**（`steady` / `breath`）；逐键 `0x8081` 空间灯效计划在后续版本提供。
 
 ---
 
@@ -180,7 +193,7 @@ controller.setProgram(program)
 
 | 命令 | 需要硬件 | 覆盖内容 |
 | :--- | :---: | :--- |
-| `npm test` | 否 | 32 个确定性测试套件：CRC / 0x0F / VIA 编解码、Mock HID 端口上的驱动生命周期、2×3 灯效矩阵、director 事件账本、controller 释放 / 重扫、插件路由 / 工具接线、配置持久化（排队 / 失败 / 重载恢复 / 并发写） |
+| `npm test` | 否 | 39 个确定性测试套件：CRC / 0x0F / VIA / HID++ 编解码、Mock HID 端口上的驱动生命周期、板载 profile 检测 / fn9 恢复、目录 CRC 校验与动态长度、profile id/location 匹配、2×3 灯效矩阵、director 事件账本、controller 释放 / 重扫 / host 模式跳过与提示、插件路由 / 工具接线、配置持久化（排队 / 失败 / 重载恢复 / 并发写） |
 | `npm run simulate` | 否 | 交互式预览控制台：选择灯珠类型并实时编辑颜色模式 / 动态 / 亮度 / 节奏，每一帧都由真实的 `renderProgram()` 渲染；另外还有完整的 `AuraController` + 驱动回放，运行在内存 Raw HID 端口上 |
 | `npm run doctor` | 是 | 枚举匹配的 Raw HID 接口 |
 | `npm run smoke` | 是 | 真机五阶段氛围灯序列和干净交还 |

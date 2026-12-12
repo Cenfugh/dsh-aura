@@ -10,6 +10,7 @@
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import path from 'node:path'
+import { crc32 as nodeCrc32 } from 'node:zlib'
 
 import {
   AuraController,
@@ -1354,6 +1355,365 @@ test('Host persistence does not lose a newer immediate edit while a write is in 
   assert.equal(status.persist.dirty, false)
 
   for (const cleanup of cleanups) await cleanup()
+})
+
+class MockHidppPort {
+  constructor({ control = 0x03, events = 0x05, profileMode = 0x03, activeProfile = 0x01, directory = null } = {}) {
+    this.control = control
+    this.events = events
+    this.profileMode = profileMode
+    this.activeProfile = activeProfile
+    this.configureCalls = []
+    this.writes = []
+    this.inbox = []
+    this.closed = false
+    // G PRO X TKL RAPID user directory: 3 lighting profiles + mode status +
+    // analog keys, 56 bytes, as read from hardware.
+    this.directory = directory ? new Uint8Array(directory) : new Uint8Array([
+      0x30, 0x5c, 0xb9, 0xbd, 0x05,
+      0x01, 0x81, 0x01, 0x40, 0x6d, 0x01, 0x01, 0x44, 0x60, 0x08,
+      0x02, 0x81, 0x01, 0x40, 0x6d, 0x01, 0x01, 0x44, 0x60, 0x09,
+      0x03, 0x81, 0x01, 0x40, 0x6d, 0x01, 0x01, 0x44, 0x60, 0x0a,
+      0x05, 0x1b, 0x05, 0x40, 0x0d, 0x17, 0x44, 0x10, 0x66, 0x0d,
+      0x06, 0x1b, 0x08, 0x00, 0xce, 0xd5, 0x96, 0x19, 0xfc, 0x0e,
+      0xff,
+    ])
+  }
+
+  enqueue(featureIndex, functionId, swId, params) {
+    const report = new Uint8Array(4 + params.length)
+    report[0] = 0x11
+    report[1] = 0xff
+    report[2] = featureIndex
+    report[3] = ((functionId & 0x0f) << 4) | (swId & 0x0f)
+    report.set(params, 4)
+    this.inbox.push(report)
+  }
+
+  async writeOutput(reportId, payload) {
+    const p = new Uint8Array(payload)
+    this.writes.push({ reportId, payload: p })
+    const feature = p[1]
+    const fn = p[2] >> 4
+    const swId = p[2] & 0x0f
+    const params = p.subarray(3)
+
+    if (feature === 0x00 && fn === 0x00) {
+      const id = (params[0] << 8) | params[1]
+      const index = id === 0x8071 ? 6 : id === 0x8101 ? 12 : 0
+      this.enqueue(0x00, 0x00, swId, [index, 0, id === 0x8071 ? 4 : 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+      return
+    }
+    if (feature === 0x06 && fn === 0x05) {
+      if (params[0] === 0x00) {
+        this.enqueue(0x06, 0x05, swId, [0, this.control, this.events, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+      } else {
+        this.control = params[1]
+        this.events = params[2]
+        this.enqueue(0x06, 0x05, swId, [1, this.control, this.events, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+      }
+      return
+    }
+    if (feature === 0x06 && fn === 0x08) {
+      this.enqueue(0x06, 0x08, swId, [1, params[1] ?? 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+      return
+    }
+    if (feature === 0x06 && fn === 0x00) {
+      if (params[0] === 0x00 && params[1] === 0xff) {
+        this.enqueue(0x06, 0x00, swId, [0, 0, 0, 1, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+      } else {
+        const effectIndex = params[1]
+        const effectId = effectIndex === 0x01 ? 0x0001 : effectIndex === 0x00 ? 0x0000 : 0x000a
+        this.enqueue(0x06, 0x00, swId, [0, effectIndex, (effectId >> 8) & 0xff, effectId & 0xff, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+      }
+      return
+    }
+    if (feature === 0x06 && fn === 0x01) {
+      this.enqueue(0x06, 0x01, swId, [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+      return
+    }
+    if (feature === 0x0c && fn === 0x06) {
+      if (params[0] === 0x00) {
+        this.enqueue(0x0c, 0x06, swId, [this.profileMode, 0x00, this.activeProfile, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+      } else {
+        this.profileMode = params[0]
+        this.enqueue(0x0c, 0x06, swId, [1, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+      }
+      return
+    }
+    if (feature === 0x0c && fn === 0x08) {
+      // fn8 Load: acknowledge; the directory bytes are served by fnC below.
+      this.enqueue(0x0c, 0x08, swId, [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+      return
+    }
+    if (feature === 0x0c && fn === 0x0c) {
+      const offset = (params[0] << 8) | params[1]
+      const chunk = new Uint8Array(16)
+      for (let i = 0; i < 16; i++) chunk[i] = this.directory[offset + i] ?? 0
+      this.enqueue(0x0c, 0x0c, swId, Array.from(chunk))
+      return
+    }
+    if (feature === 0x0c && fn === 0x09) {
+      this.configureCalls.push(Array.from(params))
+      this.enqueue(0x0c, 0x09, swId, [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+      return
+    }
+    this.enqueue(feature, fn, swId, [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+  }
+
+  async readInput(timeoutMs = 0) {
+    if (this.inbox.length > 0) return this.inbox.shift()
+    await new Promise(resolve => setTimeout(resolve, Math.min(Math.max(timeoutMs, 1), 20)))
+    return this.inbox.shift() ?? null
+  }
+
+  async close() {
+    this.closed = true
+  }
+}
+
+test('Logitech PRO X TKL RAPID returns to firmware mode and restores the G HUB claim', async () => {
+  const descriptor = {
+    vendorId: 0x046d,
+    productId: 0xc35b,
+    productName: 'PRO X RAPID',
+    usagePage: 0xff00,
+    usage: 0x01,
+    interfaceNumber: 2,
+  }
+  const registry = createDefaultDriverRegistry()
+  const driver = registry.resolveDriver(descriptor)
+  assert.ok(driver)
+  assert.equal(driver.id, 'logitech-hidpp')
+  assert.equal(driver.capabilities.layout, 'point')
+  assert.deepEqual(driver.capabilities.motions, ['steady', 'breath'])
+  // The same HID interface is listed once as usage 1 and once as usage 2;
+  // only the vendor HID++ collection (usage 1) may match.
+  assert.equal(registry.resolveDriver({ ...descriptor, usage: 2 }), undefined)
+
+  const port = new MockHidppPort()
+  const session = await driver.acquire(port, new Set(['ambient']))
+  assert.ok(session)
+  assert.equal(port.control, 0x03)
+  assert.equal(port.events, 0x05)
+
+  await driver.render(session, new Uint8Array([255, 255, 255]))
+  const staticWrites = port.writes.filter(w => w.payload[1] === 0x06 && (w.payload[2] >> 4) === 0x01)
+  assert.equal(staticWrites.length, 1)
+  const white = staticWrites[0].payload
+  assert.equal(white[2] & 0x0f, 0x0f)
+  assert.equal(white[5], 255)
+  assert.equal(white[6], 255)
+  assert.equal(white[7], 255)
+  assert.equal(white[8], 0x02)
+  assert.equal(white[15], 0x01)
+
+  const before = port.writes.length
+  await driver.render(session, new Uint8Array([255, 255, 255]))
+  assert.equal(port.writes.length, before)
+
+  await driver.release(session)
+  assert.equal(port.closed, true)
+
+  const swWrites = port.writes.filter(w => w.payload[1] === 0x06 && (w.payload[2] >> 4) === 0x05 && w.payload[3] === 0x01)
+  assert.ok(swWrites.some(w => w.payload[4] === 0 && w.payload[5] === 0))
+  const restore = swWrites[swWrites.length - 1]
+  assert.equal(restore.payload[4], 0x03)
+  assert.equal(restore.payload[5], 0x05)
+
+  const modeWrites = port.writes.filter(w => w.payload[1] === 0x0c && (w.payload[2] >> 4) === 0x06)
+  assert.ok(modeWrites.some(w => w.payload[3] === 0x05))
+  assert.ok(modeWrites.some(w => w.payload[3] === 0x03))
+
+  // fn9 Configure reactivates the stored profile and reloads its lighting.
+  assert.equal(port.configureCalls.length, 1)
+  assert.deepEqual(
+    port.configureCalls[0].slice(0, 11),
+    [0x81, 0x01, 0x01, 0x00, 0x01, 0x00, 0x6d, 0x01, 0x01, 0x44, 0x60],
+  )
+
+  const black = port.writes.filter(w => w.payload[1] === 0x06 && (w.payload[2] >> 4) === 0x01).pop()
+  assert.equal(black.payload[5], 0)
+  assert.equal(black.payload[6], 0)
+  assert.equal(black.payload[7], 0)
+})
+
+test('Logitech driver returns to onboard firmware mode when no vendor claim exists', async () => {
+  const descriptor = {
+    vendorId: 0x046d,
+    productId: 0xc35b,
+    productName: 'PRO X RAPID',
+    usagePage: 0xff00,
+    usage: 0x01,
+    interfaceNumber: 2,
+  }
+  const driver = createDefaultDriverRegistry().resolveDriver(descriptor)
+  const port = new MockHidppPort({ control: 0, events: 0 })
+  const session = await driver.acquire(port, new Set(['ambient']))
+  assert.equal(port.control, 0x03)
+  await driver.release(session)
+
+  const swWrites = port.writes.filter(w => w.payload[1] === 0x06 && (w.payload[2] >> 4) === 0x05 && w.payload[3] === 0x01)
+  assert.ok(swWrites.some(w => w.payload[4] === 0 && w.payload[5] === 0))
+  const modeWrites = port.writes.filter(w => w.payload[1] === 0x0c && (w.payload[2] >> 4) === 0x06)
+  assert.ok(modeWrites.some(w => w.payload[3] === 0x03))
+  assert.equal(port.configureCalls.length, 1)
+})
+
+test('Logitech driver skips takeover when the keyboard is in vendor host mode', async () => {
+  const descriptor = {
+    vendorId: 0x046d,
+    productId: 0xc35b,
+    productName: 'PRO X RAPID',
+    usagePage: 0xff00,
+    usage: 0x01,
+    interfaceNumber: 2,
+  }
+  const driver = createDefaultDriverRegistry().resolveDriver(descriptor)
+  const port = new MockHidppPort({ profileMode: 0 })
+  const result = await driver.acquire(port, new Set(['ambient']))
+  assert.equal(result.skipped, true)
+  assert.equal(result.reason, 'vendor-host-mode')
+
+  const claimWrites = port.writes.filter(w => w.payload[1] === 0x06 && (w.payload[2] >> 4) === 0x05 && w.payload[3] === 0x01)
+  assert.equal(claimWrites.length, 0)
+  const hostModeWrites = port.writes.filter(w => w.payload[1] === 0x0c && (w.payload[2] >> 4) === 0x06 && w.payload[3] !== 0)
+  assert.equal(hostModeWrites.length, 0)
+  assert.equal(port.configureCalls.length, 0)
+})
+
+test('Logitech driver skips a corrupt onboard profile directory', async () => {
+  const descriptor = {
+    vendorId: 0x046d,
+    productId: 0xc35b,
+    productName: 'PRO X RAPID',
+    usagePage: 0xff00,
+    usage: 0x01,
+    interfaceNumber: 2,
+  }
+  const driver = createDefaultDriverRegistry().resolveDriver(descriptor)
+  const port = new MockHidppPort()
+  port.directory[0] ^= 0xff
+  const result = await driver.acquire(port, new Set(['ambient']))
+  assert.equal(result.skipped, true)
+  assert.equal(result.reason, 'profile-unreadable')
+
+  const claimWrites = port.writes.filter(w => w.payload[1] === 0x06 && (w.payload[2] >> 4) === 0x05 && w.payload[3] === 0x01)
+  assert.equal(claimWrites.length, 0)
+})
+
+test('Logitech driver adapts to a shorter user directory', async () => {
+  const descriptor = {
+    vendorId: 0x046d,
+    productId: 0xc35b,
+    productName: 'PRO X RAPID',
+    usagePage: 0xff00,
+    usage: 0x01,
+    interfaceNumber: 2,
+  }
+  const driver = createDefaultDriverRegistry().resolveDriver(descriptor)
+  const base = new MockHidppPort().directory
+  const dir = new Uint8Array(46)
+  dir.set(base.subarray(0, 45))
+  dir[4] = 4
+  dir[45] = 0xff
+  const crc = nodeCrc32(dir.subarray(4)) >>> 0
+  dir[0] = (crc >>> 24) & 0xff
+  dir[1] = (crc >>> 16) & 0xff
+  dir[2] = (crc >>> 8) & 0xff
+  dir[3] = crc & 0xff
+
+  const port = new MockHidppPort({ directory: dir })
+  const session = await driver.acquire(port, new Set(['ambient']))
+  assert.ok(session)
+  assert.equal(session.vendorProfile.id, 1)
+  await driver.release(session)
+  assert.equal(port.configureCalls.length, 1)
+})
+
+test('Logitech driver maps an active profile location to its logical id', async () => {
+  const descriptor = {
+    vendorId: 0x046d,
+    productId: 0xc35b,
+    productName: 'PRO X RAPID',
+    usagePage: 0xff00,
+    usage: 0x01,
+    interfaceNumber: 2,
+  }
+  const driver = createDefaultDriverRegistry().resolveDriver(descriptor)
+  const port = new MockHidppPort({ activeProfile: 8 })
+  const session = await driver.acquire(port, new Set(['ambient']))
+  assert.ok(session)
+  assert.equal(session.vendorProfile.id, 1)
+  await driver.release(session)
+  assert.deepEqual(
+    port.configureCalls[0].slice(0, 7),
+    [0x81, 0x01, 0x01, 0x00, 0x01, 0x00, 0x6d],
+  )
+})
+
+test('AuraController keeps a persistent vendor host-mode hint', async () => {
+  const descriptor = {
+    vendorId: 0x046d,
+    productId: 0xc35b,
+    productName: 'PRO X RAPID',
+    usagePage: 0xff00,
+    usage: 0x01,
+    interfaceNumber: 2,
+  }
+  const port = new MockHidppPort()
+  const skipDriver = {
+    id: 'skip-driver',
+    displayName: 'Skip Driver',
+    verified: false,
+    filters: [],
+    capabilities: {
+      zones: ['ambient'],
+      defaultZones: ['ambient'],
+      color: true,
+      layout: 'point',
+      motions: ['steady'],
+      flowStyles: [],
+      maxFps: 10,
+      keepAliveMs: null,
+    },
+    match: () => true,
+    getLamps: () => [{ id: 0, zone: 'ambient', u: 0.5, v: 0.5 }],
+    async acquire() { return { skipped: true, reason: 'vendor-host-mode' } },
+    async render() {},
+    async release() {},
+  }
+  const controller = new AuraController({
+    registry: new DriverRegistry([skipDriver]),
+    discoverPorts: async () => [{
+      key: 'mock:skip',
+      descriptor,
+      open: async () => {
+        port.closed = false
+        return port
+      },
+    }],
+    scheduleInterval(fn, ms) {
+      const id = setInterval(fn, ms)
+      id.unref?.()
+      return () => clearInterval(id)
+    },
+  })
+
+  try {
+    await controller.configure({ enabled: true, zones: ['ambient'], brightness: 80, colorMode: 'state', motion: 'steady', idleHoldMs: 0 })
+    controller.setProgram(makeProgram({ base: 'blue' }))
+    await new Promise(resolve => setTimeout(resolve, 140))
+    const snap = controller.snapshot()
+    assert.equal(snap.connected, false)
+    assert.equal(snap.detected, true)
+    assert.equal(snap.vendorYielded, true)
+    assert.equal(snap.vendorYield.reason, 'vendor-host-mode')
+    assert.equal(snap.vendorYield.displayName, 'Skip Driver')
+    assert.equal(port.closed, true)
+  } finally {
+    await controller.dispose()
+  }
 })
 
 let passed = 0
