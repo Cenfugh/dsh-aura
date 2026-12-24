@@ -16,6 +16,7 @@ import {
   parseHexColor,
 } from './src/core/index.js'
 import { discoverNodeHidPorts, isNodeHidAvailable } from './src/host/node-hid-port.js'
+import { BleBridgeClient } from './src/host/ble-port.js'
 import { LightingDirector } from './src/host/state-aggregator.js'
 
 export const name = 'dsh-aura'
@@ -174,6 +175,7 @@ function jsonResponse(body, status = 200) {
 export function apply(ctx, rawConfig) {
   let config = normalizeAuraConfig(rawConfig)
   const registry = createDefaultDriverRegistry()
+  const bleBridge = new BleBridgeClient()
 
   let revision = 1
   let nodeHidReady = false
@@ -188,9 +190,30 @@ export function apply(ctx, rawConfig) {
 
   // Keep cyan through a tool burst: 1200ms > 520ms crossfade and typical tool-to-tool gaps.
   const director = new LightingDirector({ baseHoldMs: TOOL_BOUNDARY_SETTLE_MS })
+  const discoverHostPorts = async () => {
+    const hidPorts = await discoverNodeHidPorts()
+    let blePorts = []
+    try {
+      blePorts = await bleBridge.discoverPorts()
+    } catch (error) {
+      bleBridge.lastError = error instanceof Error ? error.message : String(error)
+    }
+    if (blePorts.length === 0) return hidPorts
+    // The 2.4 GHz receiver's vendor HID interface stays enumerated even while
+    // the keyboard itself is in Bluetooth mode; writing to it only ends in an
+    // ACK timeout.  When the live BLE GATT connection is available, drop that
+    // stale Raw HID candidate and use Bluetooth.
+    const withoutStaleMade90Hid = hidPorts.filter(port => !(
+      port.descriptor.usagePage === 0xff60 &&
+      port.descriptor.usage === 0x61 &&
+      (port.descriptor.vendorId === 0x3854 ||
+        /MADE90/i.test(port.descriptor.productName || ''))
+    ))
+    return [...withoutStaleMade90Hid, ...blePorts]
+  }
   const hostController = new AuraController({
     registry,
-    discoverPorts: discoverNodeHidPorts,
+    discoverPorts: discoverHostPorts,
     onStatusChange: bumpRevision,
   })
 
@@ -248,6 +271,12 @@ export function apply(ctx, rawConfig) {
       lighting: hostSnap.lighting,
       activeTransport,
       nodeHidReady,
+      ble: {
+        available: bleBridge.available,
+        state: bleBridge.lastStatus?.state ?? null,
+        device: bleBridge.lastStatus?.device ?? null,
+        lastError: bleBridge.lastError,
+      },
       host: udev ? { ...hostSnap, udev } : hostSnap,
       persist: persistStatus(),
       drivers: registry.list().map(d => ({
@@ -568,6 +597,7 @@ export function apply(ctx, rawConfig) {
       for (const wake of waiters) wake()
       waiters.clear()
       await hostController.dispose()
+      await bleBridge.dispose()
     }
   }, 'dsh-aura: host runtime')
 
@@ -623,7 +653,7 @@ export function apply(ctx, rawConfig) {
   ctx.inject(['tools'], (toolCtx) => {
     toolCtx.effect(() => toolCtx.tools.register({
       name: 'aura_control',
-      description: 'Inspect or adjust dsh-aura peripheral ambient lighting settings, rescan local HID devices, or trigger a temporary status light preview.',
+      description: 'Inspect or adjust dsh-aura peripheral ambient lighting settings, rescan local HID/BLE devices, or trigger a temporary status light preview.',
       parameters: {
         type: 'object',
         additionalProperties: false,
@@ -631,7 +661,7 @@ export function apply(ctx, rawConfig) {
           action: {
             type: 'string',
             enum: ['status', 'configure', 'preview', 'clear_preview', 'rescan'],
-            description: 'Operation to perform: status reads connected devices and settings; configure updates settings; preview plays an effect temporarily; clear_preview resumes live state; rescan probes local USB/2.4G HID devices.',
+            description: 'Operation to perform: status reads connected devices and settings; configure updates settings; preview plays an effect temporarily; clear_preview resumes live state; rescan probes local HID devices and the macOS Bluetooth bridge.',
           },
           enabled: {
             type: 'boolean',
@@ -721,7 +751,7 @@ export function apply(ctx, rawConfig) {
           const v = /** @type {any} */ (value)
           const devices = Array.isArray(v.host?.devices) ? v.host.devices : []
           const devSummary = devices.length > 0
-            ? devices.map(d => `${d.displayName} (${d.lampCount} LEDs, ${d.colorMode || 'auto'}/${d.motion || 'auto'})`).join(', ')
+            ? devices.map(d => `${d.displayName} (${d.lampCount} LEDs${d.transport === 'ble' ? ', BLE' : ''}, ${d.colorMode || 'auto'}/${d.motion || 'auto'})`).join(', ')
             : 'none on host'
           const flash = v.lighting?.flash?.kind || 'none'
           const persist = v.persist

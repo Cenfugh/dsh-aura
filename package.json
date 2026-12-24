@@ -1,6 +1,6 @@
 {
   "name": "dsh-aura",
-  "version": "0.2.7",
+  "version": "0.2.8-ble.0",
   "description": "Ambient peripheral lighting sync for DeepSeek Harness — 2x3 single/state x steady/breath/flow matrix, driverless Raw HID (node-hid + WebHID SSH passthrough), MelGeek MADE90 2.4GHz (verified), Logitech G PRO X TKL RAPID HID++ 2.0 (macOS, Windows and Linux verified, firmware steady/breath, G HUB coexistence) and generic QMK/VIA support.",
   "license": "MIT",
   "repository": {
@@ -31,6 +31,7 @@
     "cordis.patch.yml",
     "src",
     "scripts",
+    "native",
     "locale/*.json",
     "docs",
     "icon.svg",
@@ -75,6 +76,7 @@
   ],
   "scripts": {
     "build": "node scripts/build-client.mjs",
+    "ble:build": "node scripts/build-ble-bridge.mjs",
     "test": "node test/run.mjs",
     "simulate": "node scripts/simulate.mjs",
     "simulate:check": "node scripts/simulate.mjs --check",
