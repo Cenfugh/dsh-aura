@@ -168,6 +168,13 @@ export function createMelgeekHiveDriver(profile) {
   }
 
   function isWirelessDevice(desc) {
+    // The 0x303a:0x8360 wired interface uses the same Raw HID/ MG framing but
+    // does not route through the 2.4GHz receiver, so byte 4 must stay 0 and
+    // there is no receiver ACK to wait for.  Do not infer this from the
+    // product name here: it still says "MADE90 PW-2.4G" in that mode.
+    if (desc.transport === 'ble' || desc.vendorId === 0x303a || desc.productId === 0x8360) {
+      return false
+    }
     if (wirelessPids.has(desc.productId)) return true
     return (desc.productName || '').toUpperCase().includes('2.4G')
   }
@@ -185,16 +192,26 @@ export function createMelgeekHiveDriver(profile) {
       motions: ['steady', 'breath', 'flow'],
       flowStyles: ['wave', 'sweep', 'comet', 'converge'],
       maxFps: 60,
+      // BLE writes are individually acknowledged and a full 201-lamp frame is
+      // 12 packets.  Cap the controller loop so busy frames do not starve the
+      // CoreBluetooth queue; 15 FPS still reads as smooth ambient flow.
+      bleMaxFps: 15,
       keepAliveMs: 850,
     },
     presentation: profile.presentation || null,
 
     match(desc) {
-      if (desc.vendorId !== profile.vendorId || !isRawInterface(desc)) return false
-      if (wirelessPids.has(desc.productId) || wiredPids.has(desc.productId)) return true
+      if (!isRawInterface(desc)) return false
       const upper = (desc.productName || '').toUpperCase()
+      const namedProfileDevice = hints.length > 0 && hints.some(h => upper.includes(h))
+      // Some MADE90 firmware revisions enumerate the same vendor Raw HID
+      // interface under Espressif's 0x303a:0x8360 ID after switching connection
+      // modes.  The product name + raw usage page still identify it uniquely,
+      // so do not require MelGeek's 0x3854 vendor ID for a named MADE90.
+      if (desc.vendorId !== profile.vendorId && !namedProfileDevice) return false
+      if (wirelessPids.has(desc.productId) || wiredPids.has(desc.productId)) return true
       if (hints.length === 0) return true
-      return hints.some(h => upper.includes(h)) || upper === ''
+      return namedProfileDevice || upper === ''
     },
 
     getLamps(activeZones) {

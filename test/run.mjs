@@ -38,6 +38,7 @@ import {
 } from '../src/core/index.js'
 import { buildMelgeekProfileFromHiveCache } from '../scripts/extract-profile.mjs'
 import { NodeHidPort, planNodeHidPorts } from '../src/host/node-hid-port.js'
+import { BleBridgeClient, BlePort } from '../src/host/ble-port.js'
 import { WebHidPort, discoverWebHidPorts } from '../src/client/web-hid-port.js'
 import { LightingDirector } from '../src/host/state-aggregator.js'
 import { Config as HostConfigSchema, apply as applyHostPlugin, normalizeAuraConfig } from '../index.js'
@@ -2678,6 +2679,86 @@ test('AuraController exposes the preview flag on the lighting snapshot', async (
   } finally {
     await controller.dispose()
   }
+})
+
+test('BLE port reuses MelGeek MG frames and selects unacknowledged writes for colour chunks', async () => {
+  const writes = []
+  const forgotten = []
+  const fakeBridge = {
+    async write(bytes, options) {
+      writes.push({ hex: Buffer.from(bytes).toString('hex'), ...options })
+    },
+    forgetPort(port) {
+      forgotten.push(port)
+    },
+  }
+  const port = new BlePort(fakeBridge, { id: 'ble-test', name: 'MADE90 PW-BT1' })
+  assert.equal(port.info.transport, 'ble')
+  assert.equal(port.info.vendorId, 0x3854)
+  assert.equal(port.info.productName, 'MADE90 PW-BT1')
+
+  const control = encodeMelgeekPacket(0x85, new Uint8Array([1]), false)
+  const color = encodeMelgeekColorChunks(97, new Uint8Array(17 * 3), false)[0]
+  await port.writeOutput(0, control)
+  await port.writeOutput(0, color)
+  assert.equal(writes[0].withoutResponse, false)
+  assert.equal(writes[1].withoutResponse, true)
+  assert.equal(writes[0].hex, Buffer.from(control).toString('hex'))
+  assert.equal(writes[1].hex, Buffer.from(color).toString('hex'))
+  await assert.rejects(() => port.writeOutput(1, control), /report id/)
+
+  await port.close()
+  assert.equal(port.closed, true)
+  assert.equal(forgotten[0], port)
+})
+
+test('BLE bridge client maps a powered BLE keyboard status to a transport-tagged candidate', async () => {
+  const client = new BleBridgeClient({ bridgePath: '/nonexistent' })
+  Object.defineProperty(client, 'available', { configurable: true, value: true })
+  client.start = async () => {}
+  client.child = {
+    stdin: {
+      writable: true,
+      write(line) {
+        const request = JSON.parse(line)
+        setImmediate(() => client._onMessage({
+          id: request.id,
+          ok: true,
+          state: 'poweredOn',
+          ready: false,
+          device: { id: 'ble-test-id', name: 'MADE90 PW-BT1' },
+        }))
+      },
+    },
+  }
+  const ports = await client.discoverPorts()
+  assert.equal(ports.length, 1)
+  assert.equal(ports[0].key, 'ble:ble-test-id')
+  assert.equal(ports[0].descriptor.transport, 'ble')
+  assert.equal(ports[0].descriptor.productName, 'MADE90 PW-BT1')
+  assert.equal(ports[0].descriptor.usagePage, 0xff60)
+  await client.dispose()
+})
+
+test('MADE90 driver recognises the 0x303a MADE90 interface and sends non-wireless Raw HID frames', async () => {
+  const registry = createDefaultDriverRegistry()
+  const desc = {
+    vendorId: 0x303a,
+    productId: 0x8360,
+    productName: 'MADE90 PW-2.4G',
+    usagePage: 0xff60,
+    usage: 0x61,
+    interfaceNumber: 2,
+  }
+  const driver = registry.resolveDriver(desc)
+  assert.equal(driver?.id, 'melgeek-made90')
+  const port = new MockHidPort(desc)
+  const session = await driver.acquire(port, new Set(['ambient']))
+  assert.equal(session.lamps.length, 201)
+  assert.equal(session.wireless, false)
+  assert.equal(port.writes[0].payload[1], 0x85)
+  assert.equal(port.writes[0].payload[4], 0)
+  await driver.release(session)
 })
 
 let passed = 0

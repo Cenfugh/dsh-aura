@@ -284,6 +284,7 @@ export class AuraController {
         productName: sink.port.info.productName,
         vendorId: sink.port.info.vendorId,
         productId: sink.port.info.productId,
+        transport: sink.port.info.transport || 'hid',
         lampCount: sink.lamps.length,
         colorMode: resolved.colorMode,
         motion: resolved.motion,
@@ -469,7 +470,13 @@ export class AuraController {
     for (const sink of this.sinks.values()) {
       const options = this._optionsForSink(sink)
       if (programNeedsAnimation(program, nowMs, options)) animated = true
-      const deviceFps = Number(sink.driver.capabilities?.maxFps) || 60
+      const bleFps = sink.port?.info?.transport === 'ble'
+        ? Number(sink.driver.capabilities?.bleMaxFps)
+        : 0
+      const deviceFps = Math.min(
+        Number(sink.driver.capabilities?.maxFps) || 60,
+        bleFps > 0 ? bleFps : 60,
+      )
       maxFps = Math.min(maxFps, deviceFps)
     }
     if (!animated) return Math.min(steadyFps(), maxFps)
@@ -549,6 +556,7 @@ export class AuraController {
         productName: candidate.descriptor.productName,
         vendorId: candidate.descriptor.vendorId,
         productId: candidate.descriptor.productId,
+        transport: candidate.descriptor.transport || 'hid',
         lampCount: lamps.length,
         colorMode: resolved.colorMode,
         motion: resolved.motion,

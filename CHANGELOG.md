@@ -2,6 +2,28 @@
 
 All notable changes to this project are documented in this file. The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project follows [Semantic Versioning](https://semver.org/). While pre-1.0, minor versions may include breaking changes.
 
+## [0.2.8-ble.0] - 2026-12-24
+
+### Added
+
+- macOS Bluetooth transport for the MelGeek MADE90. A small CoreBluetooth
+  helper (`native/macos/dsh-aura-ble-bridge`, universal arm64 + x86_64) exposes
+  the vendor GATT service `0x3854`, write endpoint `0x3855`, and notify
+  endpoint `0x3856` to the Node Host. It reuses the existing MelGeek MG packet
+  codec/lighting driver.
+- BLE transport status (`ble`), `BLE` marker in `aura_control` device output,
+  and Bluetooth / Raw HID generic labels in Settings.
+- BLE writes use acknowledged GATT writes for control commands and
+  `writeWithoutResponse` for colour chunks, with a 15 FPS BLE animation cap.
+
+### Fixed
+
+- Recognise a MADE90 vendor Raw HID interface exposed as `0x303a:0x8360`
+  after a connection-mode switch and drive it with the non-wireless protocol.
+- Keep the 2.4GHz receiver path working when the keyboard is in Bluetooth
+  mode: prefer the live BLE GATT device and ignore the receiver's stale Raw HID
+  candidate.
+
 ## [0.2.7] - 2026-12-13
 
 ### Added

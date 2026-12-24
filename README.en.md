@@ -116,6 +116,15 @@ dsh plugin --profile web add /absolute/path/to/dsh-aura
 
 Open **Settings → Ambient aura** (`设置 → 氛围外设`) to inspect connection status, pair a WebHID keyboard on remote SSH hosts, choose colour mode / motion, adjust brightness and rhythm, or preview effects. You can also ask the agent directly via the `aura_control` tool.
 
+### macOS Bluetooth (0.2.8-ble.0 local build)
+
+With the MADE90 in Bluetooth mode and connected to macOS, the Host discovers the
+`MADE90 PW-BT1` vendor GATT service and drives lighting through the bundled
+CoreBluetooth helper `native/macos/dsh-aura-ble-bridge` (universal arm64 +
+x86_64). Control frames use acknowledged GATT writes; colour chunks use
+`writeWithoutResponse` and the BLE animation loop is capped at 15 FPS. Rebuild
+the helper with `npm run ble:build`. Bluetooth is macOS-only in this build.
+
 ---
 
 ## Remote SSH + WebUI Setup

@@ -937,6 +937,7 @@ var AuraController = class {
         productName: sink.port.info.productName,
         vendorId: sink.port.info.vendorId,
         productId: sink.port.info.productId,
+        transport: sink.port.info.transport || "hid",
         lampCount: sink.lamps.length,
         colorMode: resolved.colorMode,
         motion: resolved.motion,
@@ -1100,7 +1101,11 @@ var AuraController = class {
     for (const sink of this.sinks.values()) {
       const options = this._optionsForSink(sink);
       if (programNeedsAnimation(program, nowMs, options)) animated = true;
-      const deviceFps = Number(sink.driver.capabilities?.maxFps) || 60;
+      const bleFps = sink.port?.info?.transport === "ble" ? Number(sink.driver.capabilities?.bleMaxFps) : 0;
+      const deviceFps = Math.min(
+        Number(sink.driver.capabilities?.maxFps) || 60,
+        bleFps > 0 ? bleFps : 60
+      );
       maxFps = Math.min(maxFps, deviceFps);
     }
     if (!animated) return Math.min(steadyFps(), maxFps);
@@ -1171,6 +1176,7 @@ var AuraController = class {
         productName: candidate.descriptor.productName,
         vendorId: candidate.descriptor.vendorId,
         productId: candidate.descriptor.productId,
+        transport: candidate.descriptor.transport || "hid",
         lampCount: lamps.length,
         colorMode: resolved.colorMode,
         motion: resolved.motion,
@@ -4259,6 +4265,10 @@ function createMelgeekHiveDriver(profile) {
       motions: ["steady", "breath", "flow"],
       flowStyles: ["wave", "sweep", "comet", "converge"],
       maxFps: 60,
+      // BLE writes are individually acknowledged and a full 201-lamp frame is
+      // 12 packets.  Cap the controller loop so busy frames do not starve the
+      // CoreBluetooth queue; 15 FPS still reads as smooth ambient flow.
+      bleMaxFps: 15,
       keepAliveMs: 850
     },
     presentation: profile.presentation || null,
@@ -4777,8 +4787,8 @@ var DICT_ZH = {
   state_awaiting_human: "\u7B49\u5F85\u4EBA\u5DE5\u786E\u8BA4 / \u56DE\u7B54",
   state_completed: "\u56DE\u5408\u5DF2\u5B8C\u6210",
   state_error: "\u6267\u884C\u5F02\u5E38\u544A\u8B66",
-  channelHost: "\u5DF2\u7531\u672C\u673A\u540E\u53F0\u76F4\u8FDE (node-hid) \u2014 \u5173\u95ED\u7F51\u9875\u4F9D\u7136\u751F\u6548",
-  channelHostIdle: "\u672C\u673A\u540E\u53F0\u5DF2\u5C31\u7EEA (node-hid) \u2014 \u5F53\u524D\u7A7A\u95F2\u5DF2\u5F52\u8FD8\u677F\u8F7D\u706F\u6548",
+  channelHost: "\u5DF2\u7531\u672C\u673A\u540E\u53F0\u76F4\u8FDE (Raw HID / BLE) \u2014 \u5173\u95ED\u7F51\u9875\u4F9D\u7136\u751F\u6548",
+  channelHostIdle: "\u672C\u673A\u540E\u53F0\u5DF2\u5C31\u7EEA (Raw HID / BLE) \u2014 \u5F53\u524D\u7A7A\u95F2\u5DF2\u5F52\u8FD8\u677F\u8F7D\u706F\u6548",
   channelWebHidActive: "\u5DF2\u7531\u5F53\u524D\u6D4F\u89C8\u5668\u76F4\u8FDE (WebHID) \u2014 \u8FDC\u7A0B SSH / \u672C\u5730\u7A7F\u900F\u751F\u6548\u4E2D",
   channelWebHidIdle: "\u6D4F\u89C8\u5668 WebHID \u5DF2\u5C31\u7EEA \u2014 \u5F53\u524D\u7A7A\u95F2\u5DF2\u5F52\u8FD8\u677F\u8F7D\u706F\u6548",
   channelStandby: "\u7B49\u5F85\u8BBE\u5907\u63A5\u5165\uFF08\u82E5\u4F7F\u7528\u8FDC\u7A0B SSH\uFF0C\u53EF\u70B9\u51FB\u53F3\u4FA7\u6388\u6743\u672C\u5730\u6D4F\u89C8\u5668\u952E\u76D8\uFF09",
@@ -4797,13 +4807,13 @@ var DICT_ZH = {
   rescanBtn: "\u91CD\u65B0\u626B\u63CF",
   insecureHint: "\u5F53\u524D\u9875\u9762\u975E\u5B89\u5168\u4E0A\u4E0B\u6587\uFF08\u975E localhost / HTTPS\uFF09\uFF0C\u6D4F\u89C8\u5668\u5DF2\u7981\u7528 WebHID\uFF1BSSH \u8FDC\u7A0B\u8BF7\u4F7F\u7528\u7AEF\u53E3\u8F6C\u53D1\u8BBF\u95EE 127.0.0.1\u3002",
   noWebHidHint: "\u5F53\u524D\u6D4F\u89C8\u5668\u4E0D\u652F\u6301 WebHID API\uFF1B\u5982\u9700\u8FDC\u7A0B SSH \u7A7F\u900F\u9A71\u52A8\u672C\u5730\u952E\u76D8\uFF0C\u8BF7\u4F7F\u7528 Chrome \u6216 Edge \u6253\u5F00\u3002",
-  noNodeHidHint: "\u5F53\u524D Host \u672A\u5B89\u88C5\u53EF\u7528 node-hid \u6A21\u5757\uFF1B\u8BF7\u5207\u6362\u4E3A\u300C\u81EA\u52A8\u9009\u8DEF\u300D\u6216\u300C\u4EC5\u6D4F\u89C8\u5668 WebHID\u300D\u3002",
+  noNodeHidHint: "\u5F53\u524D Host \u672A\u5B89\u88C5\u53EF\u7528\u7684 node-hid \u6A21\u5757\uFF0C\u4E5F\u672A\u627E\u5230 macOS BLE \u540E\u7AEF\uFF1B\u8BF7\u5207\u6362\u4E3A\u300C\u81EA\u52A8\u9009\u8DEF\u300D\u6216\u300C\u4EC5\u6D4F\u89C8\u5668 WebHID\u300D\u3002",
   enableTitle: "\u542F\u7528\u72B6\u6001\u6C1B\u56F4\u706F\u540C\u6B65",
   enableDesc: "\u5173\u95ED\u540E\u7ACB\u5373\u91CA\u653E\u786C\u4EF6\u53E5\u67C4\uFF0C\u6062\u590D\u952E\u76D8\u81EA\u8EAB\u677F\u8F7D\u706F\u6548\uFF08\u6253\u5F00\u5B98\u65B9\u6539\u952E\u9A71\u52A8\u65F6\u53EF\u4E34\u65F6\u5173\u95ED\uFF09\u3002",
   transportTitle: "\u4F20\u8F93\u901A\u9053\u7B56\u7565",
-  transportDesc: "\u81EA\u52A8\u6A21\u5F0F\u4F18\u5148\u4F7F\u7528 Host \u672C\u673A\u540E\u53F0\u76F4\u8FDE\uFF1B\u8FDC\u7AEF Linux \u65E0\u8BBE\u5907\u65F6\u81EA\u52A8\u5141\u8BB8\u6D4F\u89C8\u5668 WebHID \u63A5\u7BA1\u3002",
+  transportDesc: "\u81EA\u52A8\u6A21\u5F0F\u4F18\u5148\u4F7F\u7528 Host \u672C\u673A\u540E\u53F0\u76F4\u8FDE\uFF08Raw HID \u6216 macOS BLE\uFF09\uFF1B\u8FDC\u7AEF Linux \u65E0\u8BBE\u5907\u65F6\u81EA\u52A8\u5141\u8BB8\u6D4F\u89C8\u5668 WebHID \u63A5\u7BA1\u3002",
   transport_auto: "\u81EA\u52A8\u9009\u8DEF\uFF08\u63A8\u8350\uFF09",
-  transport_host: "\u4EC5\u672C\u673A Host (node-hid)",
+  transport_host: "\u4EC5\u672C\u673A Host (Raw HID / BLE)",
   transport_webhid: "\u4EC5\u6D4F\u89C8\u5668 WebHID",
   zonesTitle: "\u63A5\u7BA1\u706F\u533A\u8303\u56F4",
   zonesDesc: "MADE90 \u7B49\u53CC\u533A\u952E\u76D8\u652F\u6301\u4EC5\u70B9\u4EAE\u9876\u90E8\u5149\u5E55\u706F\u7BB1\uFF0C\u5B8C\u5168\u4FDD\u7559\u6309\u952E\u533A\u539F\u6709\u80CC\u5149\u3002",
@@ -4853,8 +4863,8 @@ var DICT_EN = {
   state_awaiting_human: "Awaiting your confirmation",
   state_completed: "Turn completed",
   state_error: "Error alert",
-  channelHost: "Connected via Host background (node-hid) \u2014 stays active when tab closes",
-  channelHostIdle: "Host ready (node-hid) \u2014 onboard lighting active while idle",
+  channelHost: "Connected via Host background (Raw HID / BLE) \u2014 stays active when tab closes",
+  channelHostIdle: "Host ready (Raw HID / BLE) \u2014 onboard lighting active while idle",
   channelWebHidActive: "Connected via Browser WebHID \u2014 remote SSH / local passthrough active",
   channelWebHidIdle: "Browser WebHID ready \u2014 onboard lighting active while idle",
   channelStandby: "Standby \u2014 plug in a supported keyboard or pair via WebHID for remote SSH hosts",
@@ -4873,13 +4883,13 @@ var DICT_EN = {
   rescanBtn: "Rescan",
   insecureHint: "WebHID requires a secure context (127.0.0.1 / localhost / HTTPS). Use SSH local port forwarding for remote Linux hosts.",
   noWebHidHint: "This browser does not expose WebHID. Open DSH in Chrome or Edge to drive local keyboards over remote SSH.",
-  noNodeHidHint: "Host node-hid is unavailable on this machine. Switch transport mode to Auto or Browser WebHID.",
+  noNodeHidHint: "Host node-hid is unavailable and no macOS BLE backend was found. Switch transport mode to Auto or Browser WebHID.",
   enableTitle: "Enable ambient state sync",
   enableDesc: "Turning this off immediately releases the HID handle back to onboard firmware.",
   transportTitle: "Transport channel mode",
-  transportDesc: "Auto prefers local Host node-hid and falls back to Browser WebHID on remote SSH hosts.",
+  transportDesc: "Auto prefers the local Host background (Raw HID or macOS BLE) and falls back to Browser WebHID on remote SSH hosts.",
   transport_auto: "Auto (Recommended)",
-  transport_host: "Host only (node-hid)",
+  transport_host: "Host only (Raw HID / BLE)",
   transport_webhid: "Browser WebHID only",
   zonesTitle: "Controlled lighting zones",
   zonesDesc: "Drive only the top ambient lightbox so per-key backlights keep their onboard profile.",
@@ -5579,7 +5589,7 @@ function createAuraSettingsPage(store, t) {
         activeDevices.length > 0 ? h(
           "div",
           { className: "dsh-aura-device-list" },
-          activeDevices.map((d) => `${d.displayName} (${d.productName || "HID"}, ${d.lampCount} LEDs, ${d.colorMode || "auto"}/${d.motion || "auto"})`).join(" \xB7 ")
+          activeDevices.map((d) => `${d.displayName} (${d.transport === "ble" ? "Bluetooth BLE" : d.productName || "HID"}, ${d.lampCount} LEDs, ${d.colorMode || "auto"}/${d.motion || "auto"})`).join(" \xB7 ")
         ) : null,
         activeDevice?.fallback ? h("div", { className: "dsh-aura-device-list" }, `Fallback: ${activeDevice.fallback}`) : null,
         vendorYield ? h(
@@ -5601,7 +5611,7 @@ function createAuraSettingsPage(store, t) {
         ) : null,
         !webHidSupport.supported && webHidSupport.reason === "insecure-context" && !hostOwns && cfg.transportMode !== "host" ? h("div", { className: "dsh-aura-device-list" }, t("insecureHint")) : null,
         !webHidSupport.supported && webHidSupport.reason === "no-webhid-api" && !hostOwns && cfg.transportMode !== "host" ? h("div", { className: "dsh-aura-device-list" }, t("noWebHidHint")) : null,
-        cfg.transportMode === "host" && hostSnapshot && !hostSnapshot.nodeHidReady ? h("div", { className: "dsh-aura-device-list" }, t("noNodeHidHint")) : null,
+        cfg.transportMode === "host" && hostSnapshot && !hostSnapshot.nodeHidReady && !hostSnapshot.ble?.available ? h("div", { className: "dsh-aura-device-list" }, t("noNodeHidHint")) : null,
         uiError || networkError || hostSnapshot?.persist?.error || (permissionBlocked ? null : hostSnapshot?.host?.lastError) || webSnapshot?.lastError ? h(
           "div",
           {

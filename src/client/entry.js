@@ -43,8 +43,8 @@ const DICT_ZH = {
   state_awaiting_human: '等待人工确认 / 回答',
   state_completed: '回合已完成',
   state_error: '执行异常告警',
-  channelHost: '已由本机后台直连 (node-hid) — 关闭网页依然生效',
-  channelHostIdle: '本机后台已就绪 (node-hid) — 当前空闲已归还板载灯效',
+  channelHost: '已由本机后台直连 (Raw HID / BLE) — 关闭网页依然生效',
+  channelHostIdle: '本机后台已就绪 (Raw HID / BLE) — 当前空闲已归还板载灯效',
   channelWebHidActive: '已由当前浏览器直连 (WebHID) — 远程 SSH / 本地穿透生效中',
   channelWebHidIdle: '浏览器 WebHID 已就绪 — 当前空闲已归还板载灯效',
   channelStandby: '等待设备接入（若使用远程 SSH，可点击右侧授权本地浏览器键盘）',
@@ -63,13 +63,13 @@ const DICT_ZH = {
   rescanBtn: '重新扫描',
   insecureHint: '当前页面非安全上下文（非 localhost / HTTPS），浏览器已禁用 WebHID；SSH 远程请使用端口转发访问 127.0.0.1。',
   noWebHidHint: '当前浏览器不支持 WebHID API；如需远程 SSH 穿透驱动本地键盘，请使用 Chrome 或 Edge 打开。',
-  noNodeHidHint: '当前 Host 未安装可用 node-hid 模块；请切换为「自动选路」或「仅浏览器 WebHID」。',
+  noNodeHidHint: '当前 Host 未安装可用的 node-hid 模块，也未找到 macOS BLE 后端；请切换为「自动选路」或「仅浏览器 WebHID」。',
   enableTitle: '启用状态氛围灯同步',
   enableDesc: '关闭后立即释放硬件句柄，恢复键盘自身板载灯效（打开官方改键驱动时可临时关闭）。',
   transportTitle: '传输通道策略',
-  transportDesc: '自动模式优先使用 Host 本机后台直连；远端 Linux 无设备时自动允许浏览器 WebHID 接管。',
+  transportDesc: '自动模式优先使用 Host 本机后台直连（Raw HID 或 macOS BLE）；远端 Linux 无设备时自动允许浏览器 WebHID 接管。',
   transport_auto: '自动选路（推荐）',
-  transport_host: '仅本机 Host (node-hid)',
+  transport_host: '仅本机 Host (Raw HID / BLE)',
   transport_webhid: '仅浏览器 WebHID',
   zonesTitle: '接管灯区范围',
   zonesDesc: 'MADE90 等双区键盘支持仅点亮顶部光幕灯箱，完全保留按键区原有背光。',
@@ -120,8 +120,8 @@ const DICT_EN = {
   state_awaiting_human: 'Awaiting your confirmation',
   state_completed: 'Turn completed',
   state_error: 'Error alert',
-  channelHost: 'Connected via Host background (node-hid) — stays active when tab closes',
-  channelHostIdle: 'Host ready (node-hid) — onboard lighting active while idle',
+  channelHost: 'Connected via Host background (Raw HID / BLE) — stays active when tab closes',
+  channelHostIdle: 'Host ready (Raw HID / BLE) — onboard lighting active while idle',
   channelWebHidActive: 'Connected via Browser WebHID — remote SSH / local passthrough active',
   channelWebHidIdle: 'Browser WebHID ready — onboard lighting active while idle',
   channelStandby: 'Standby — plug in a supported keyboard or pair via WebHID for remote SSH hosts',
@@ -140,13 +140,13 @@ const DICT_EN = {
   rescanBtn: 'Rescan',
   insecureHint: 'WebHID requires a secure context (127.0.0.1 / localhost / HTTPS). Use SSH local port forwarding for remote Linux hosts.',
   noWebHidHint: 'This browser does not expose WebHID. Open DSH in Chrome or Edge to drive local keyboards over remote SSH.',
-  noNodeHidHint: 'Host node-hid is unavailable on this machine. Switch transport mode to Auto or Browser WebHID.',
+  noNodeHidHint: 'Host node-hid is unavailable and no macOS BLE backend was found. Switch transport mode to Auto or Browser WebHID.',
   enableTitle: 'Enable ambient state sync',
   enableDesc: 'Turning this off immediately releases the HID handle back to onboard firmware.',
   transportTitle: 'Transport channel mode',
-  transportDesc: 'Auto prefers local Host node-hid and falls back to Browser WebHID on remote SSH hosts.',
+  transportDesc: 'Auto prefers the local Host background (Raw HID or macOS BLE) and falls back to Browser WebHID on remote SSH hosts.',
   transport_auto: 'Auto (Recommended)',
-  transport_host: 'Host only (node-hid)',
+  transport_host: 'Host only (Raw HID / BLE)',
   transport_webhid: 'Browser WebHID only',
   zonesTitle: 'Controlled lighting zones',
   zonesDesc: 'Drive only the top ambient lightbox so per-key backlights keep their onboard profile.',
@@ -875,7 +875,7 @@ function createAuraSettingsPage(store, t) {
         ),
         activeDevices.length > 0
           ? h('div', { className: 'dsh-aura-device-list' },
-              activeDevices.map(d => `${d.displayName} (${d.productName || 'HID'}, ${d.lampCount} LEDs, ${d.colorMode || 'auto'}/${d.motion || 'auto'})`).join(' · '),
+              activeDevices.map(d => `${d.displayName} (${d.transport === 'ble' ? 'Bluetooth BLE' : (d.productName || 'HID')}, ${d.lampCount} LEDs, ${d.colorMode || 'auto'}/${d.motion || 'auto'})`).join(' · '),
             )
           : null,
         activeDevice?.fallback
@@ -907,7 +907,7 @@ function createAuraSettingsPage(store, t) {
         !webHidSupport.supported && webHidSupport.reason === 'no-webhid-api' && !hostOwns && cfg.transportMode !== 'host'
           ? h('div', { className: 'dsh-aura-device-list' }, t('noWebHidHint'))
           : null,
-        cfg.transportMode === 'host' && hostSnapshot && !hostSnapshot.nodeHidReady
+        cfg.transportMode === 'host' && hostSnapshot && !hostSnapshot.nodeHidReady && !hostSnapshot.ble?.available
           ? h('div', { className: 'dsh-aura-device-list' }, t('noNodeHidHint'))
           : null,
         (uiError || networkError || hostSnapshot?.persist?.error || (permissionBlocked ? null : hostSnapshot?.host?.lastError) || webSnapshot?.lastError)

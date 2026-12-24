@@ -17,11 +17,12 @@
 - **零厂商后台依赖**：直接通过键盘的 Raw HID 集合（`0xFF60:0x61`）在内存中驱动灯效，无需 MelGeek Hive、Razer Synapse 或 OpenRGB 常驻后台，也**不会擦写键盘板载 Flash**。
 - **双通道自适应传输（`node-hid` + 浏览器 `WebHID`）**：
   - **本机 Desktop / Web / CLI**：由 `node-hid` 在后台驱动（关闭或最小化浏览器标签页仍然生效）。
+  - **macOS 蓝牙（本地开发版 0.2.8-ble.0）**：MADE90 在蓝牙模式下走 CoreBluetooth 厂商 GATT（`0x3854` / `0x3855` / `0x3856`），由 `native/macos/dsh-aura-ble-bridge` 辅助进程驱动；键盘需先通过 macOS 蓝牙配对并连接。Host 本地驱动不依赖浏览器标签页。
   - **远程 SSH Linux Host + 本地浏览器**：当 `dsh --profile web` 运行在远端 Linux 主机并通过 SSH 端口转发访问（`http://127.0.0.1:<port>`）时，Host 只发送语义状态，本地浏览器通过 **WebHID** 直接驱动你桌面上的键盘（使用不受限的 Web Worker 定时器）。
 - **干净的板载灯效交还**：空闲时先把灯效淡出到黑色，并保持 HID 句柄一小段时间（`idleHoldMs`，默认 3 秒），以便下一轮对话从淡出状态平滑交叉淡入；随后发送 `0x85: 0x00` 释放硬件，恢复键盘原生板载灯效。
 - **可扩展硬件核心（`dsh-aura/core`）**：
   - 设备无关的 **2 × 3 灯效矩阵** —— `colorMode`（`single` / `state`）× `motion`（`steady` / `breath` / `flow`）。同一套语义程序可以渲染到 201 颗灯的矩阵灯箱、灯条或单灯 VIA 键盘。
-  - 内置 **MelGeek MADE90** 驱动：2.4GHz 接收器（`0x3854:0x0303`）已通过硬件实测，可独立控制 **201 颗顶部氛围灯**，不影响按键背光。MADE90 有线模式走通用匹配，属于 best-effort。通用 **QMK / VIA** RGB Matrix 驱动覆盖其他键盘，但只做到协议层支持，未做硬件实测。
+  - 内置 **MelGeek MADE90** 驱动：2.4GHz 接收器（`0x3854:0x0303`）已通过硬件实测，可独立控制 **201 颗顶部氛围灯**，不影响按键背光。部分固件会在连接模式切换后把同一 MADE90 Raw HID 接口枚举为 `0x303a:0x8360`（按非无线协议驱动，已实测）；它也兼容 macOS 蓝牙 GATT 通道（最多 15 FPS）。通用 **QMK / VIA** RGB Matrix 驱动覆盖其他键盘，但只做到协议层支持，未做硬件实测。
   - 内置 **Logitech G PRO X TKL RAPID** 驱动（`0x046D:0xC35B`，HID++ 2.0）：整键盘固件常亮/呼吸状态灯（状态色 + 速度），macOS 与 Windows 均已通过真机 smoke；只在键盘板载模式接管，释放时用 fn9 恢复板载光效，host 灯光层被占用（G HUB 或其他进程）时会跳过并提示，不要求退出 G HUB。
   - 新设备只需声明 `color` / `motions` / `flowStyles` / 灯区、灯珠几何和呈现默认值，不需要写状态机。
 
@@ -34,7 +35,7 @@
 | DSH | `>=0.2.2-rc.1 <0.3.0`；硬件实测 `0.2.2-rc.5`；`0.2.2-rc.1` 已按插件用到的接口核对 |
 | Node（DSH Host） | `>=24.9.0`（DSH 自身要求） |
 | Node（仅 `dsh-aura/core`） | `>=20.10.0` |
-| 操作系统 | macOS：MADE90 2.4GHz 与 Logitech G PRO X TKL RAPID 已实测。Windows：Logitech 的 Host（`node-hid`）通道已在 Windows 11 实测，HID++ short/long 集合会合并为同一个端口；MADE90 驱动在 Windows 上协议可用但未真机验证。Linux：需要 `hidraw` + udev 规则；Logitech 已在 Debian 13 的 Host（`node-hid`）通道实测。 |
+| 操作系统 | macOS：MADE90 2.4GHz、0x303a 有线接口、MADE90 蓝牙 GATT 与 Logitech G PRO X TKL RAPID 已实测。Windows：Logitech 的 Host（`node-hid`）通道已在 Windows 11 实测，HID++ short/long 集合会合并为同一个端口；MADE90 驱动在 Windows 上协议可用但未真机验证。Linux：需要 `hidraw` + udev 规则；Logitech 已在 Debian 13 的 Host（`node-hid`）通道实测。 |
 | 浏览器 WebHID | 基于 Chromium 的 Chrome / Edge / Opera。Firefox 和 Safari 不提供 WebHID。Windows 上浏览器会把 HID++ 的 short/long 集合列为两个设备，首次授权时请把两者都选中（该通道的 Windows 合并逻辑已实现，但未做浏览器真机验证；同型号键盘只支持一把）。 |
 | 硬件 | MADE90 2.4GHz：已验证。MADE90 有线：best-effort。Logitech G PRO X TKL RAPID：macOS 与 Windows 已验证（整键盘固件常亮/呼吸，G HUB 共存）；Debian 13 的 Linux Host（`node-hid`）已实测（需 udev 规则）。QMK/VIA 通用驱动：协议层支持，未做硬件实测。 |
 
@@ -115,6 +116,15 @@ dsh plugin --profile web add /absolute/path/to/dsh-aura
 - 旧的 `ShaderMixer` / `sampleShaderRgb` / `renderShaderFrame` / `samplePreviewStrip` 导出已移除。请使用 `dsh-aura/core` 的灯效程序 API（`createProgram`、`renderProgram`、`programFromSnapshot`、`resolvePresentation` 等）。
 
 打开 **设置 → 氛围外设** 可以查看连接状态、在远程 SSH 主机上配对 WebHID 键盘、选择颜色模式 / 动态、调整亮度和节奏，或预览灯效。也可以直接让 agent 通过 `aura_control` 工具操作。
+
+### macOS 蓝牙（0.2.8-ble.0 本地开发版）
+
+MADE90 切到蓝牙模式并已连接 macOS 后，Host 会自动发现 `MADE90 PW-BT1` 的厂商 GATT 服务并接管灯效。控制帧使用等待 GATT 写确认的写入，颜色块走 `writeWithoutResponse`；全局动画速率在 BLE 上封顶 15 FPS，2.4G / Raw HID 保持原速率。
+
+- 需要的辅助二进制：`native/macos/dsh-aura-ble-bridge`（已随包提供，universal arm64 + x86_64）
+- 重新构建：`npm run ble:build`（需要 macOS clang 与 CoreBluetooth）
+- 目前仅 macOS；Windows / Linux 暂无 BLE 后端
+- Bluetooth 配对与系统连接由 macOS 管理；插件只连接已经由系统蓝牙 HID 连接的设备
 
 ---
 
